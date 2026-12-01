@@ -1,0 +1,58 @@
+# Environment
+.env
+*.env
+__pycache__/
+*.py[cod]
+*$py.class
+*.db
+*.sqlite3
+
+# Node & Frontend
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# Uploads & logs
+uploads/tally/*
+!uploads/tally/.gitkeep
+logs/*.log
+backups/*.sql
+backups/*.gz
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# SQLite database files
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Database backups
+**/backups/
+
+# Uploaded customer files
+**/uploads/
+
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Node dependencies
+node_modules/
+
+# Build files
+dist/

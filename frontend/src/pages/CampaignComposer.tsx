@@ -39,6 +39,7 @@ export const CampaignComposer: React.FC<CampaignComposerProps> = ({
   const [recipientSearch, setRecipientSearch] = useState('');
   const [recipientFilter, setRecipientFilter] = useState<'ALL' | 'VALID' | 'INVALID'>('ALL');
   const [showAllRecipients, setShowAllRecipients] = useState(false);
+  const [previewIdx, setPreviewIdx] = useState(0);
 
   const [isSending, setIsSending] = useState(false);
   const [confirmModalOpen, setConfirmModalOpen] = useState(false);
@@ -51,6 +52,7 @@ export const CampaignComposer: React.FC<CampaignComposerProps> = ({
         api.getCampaignReadiness(hasImage),
       ]);
       setBatchData(bRes);
+      setPreviewIdx(0);
       setReadiness(rRes);
     } catch (err: any) {
       triggerToast(err?.message || 'Failed to load batch recipients', 'error');
@@ -142,7 +144,13 @@ export const CampaignComposer: React.FC<CampaignComposerProps> = ({
   });
 
   const visibleRecipients = showAllRecipients ? filteredRecipients : filteredRecipients.slice(0, 15);
-  const sampleName = batchData?.recipients[0]?.customer_name || 'Customer Name';
+  const recipientsList = batchData?.recipients || [];
+  const safePreviewIdx = recipientsList.length > 0 ? previewIdx % recipientsList.length : 0;
+  const previewCustomer = recipientsList[safePreviewIdx] || null;
+  const sampleName = previewCustomer?.customer_name || 'Customer Name';
+  const collapsedMessagePreview = messageText.trim().replace(/\s+/g, ' ');
+  const firstCust = recipientsList[0];
+  const lastCust = recipientsList.length > 0 ? recipientsList[recipientsList.length - 1] : null;
 
   return (
     <div className="space-y-6">
@@ -159,6 +167,66 @@ export const CampaignComposer: React.FC<CampaignComposerProps> = ({
         <div className="text-xs text-slate-500 dark:text-slate-400">
           Selected Batch: <strong className="text-slate-900 dark:text-white">{selectedDay}</strong> ({batchData?.total_customers ?? 0} customers)
         </div>
+      </div>
+
+      {/* Prominent Loaded Batch Data Proof Banner */}
+      <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-4 dark:border-emerald-900/60 dark:bg-emerald-950/25">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-600 px-2.5 py-0.5 text-[10px] font-extrabold text-white">
+                <CheckCircle2 className="h-3 w-3" />
+                DATA LOADED FROM DATABASE
+              </span>
+              <span className="text-sm font-extrabold text-slate-900 dark:text-white">
+                {selectedDay} BATCH &bull; {batchData?.valid_customers ?? 0} Valid Selected ({batchData?.invalid_customers ?? 0} Invalid Skipped)
+              </span>
+            </div>
+            {firstCust && lastCust ? (
+              <p className="mt-1.5 text-xs text-slate-700 dark:text-slate-300">
+                Range loaded: <strong>#{firstCust.batch_position} {firstCust.customer_name}</strong> ({firstCust.normalized_phone})
+                {' '}&rarr;{' '}
+                <strong>#{lastCust.batch_position} {lastCust.customer_name}</strong> ({lastCust.normalized_phone})
+              </p>
+            ) : (
+              <p className="mt-1 text-xs text-amber-700 dark:text-amber-300">
+                {isLoadingBatch ? 'Loading customer batch from database...' : 'No customers found in this batch yet.'}
+              </p>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              setShowAllRecipients(true);
+              document.getElementById('recipient-summary-section')?.scrollIntoView({ behavior: 'smooth' });
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-3 py-1.5 text-xs font-bold text-emerald-800 hover:bg-emerald-50 dark:border-emerald-800 dark:bg-slate-900 dark:text-emerald-300"
+          >
+            <Users className="h-3.5 w-3.5" />
+            <span>Inspect All {batchData?.total_customers ?? 0} Loaded Recipients</span>
+          </button>
+        </div>
+
+        {recipientsList.length > 0 && (
+          <div className="mt-3 flex flex-wrap gap-2">
+            {recipientsList.slice(0, 3).map((r) => (
+              <span
+                key={r.id}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-white/90 px-2.5 py-1 text-[11px] text-slate-800 dark:border-emerald-900/60 dark:bg-slate-900/80 dark:text-slate-200"
+              >
+                <span className="font-mono text-slate-400">#{r.batch_position}</span>
+                <span className="font-bold">{r.customer_name}</span>
+                <span className="font-mono text-emerald-700 dark:text-emerald-400">{r.normalized_phone}</span>
+              </span>
+            ))}
+            {recipientsList.length > 3 && (
+              <span className="inline-flex items-center px-2 py-1 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                + {recipientsList.length - 3} more in {selectedDay} batch
+              </span>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Main Composer Grid: Left Form + Right Live WhatsApp Preview */}
@@ -313,10 +381,40 @@ export const CampaignComposer: React.FC<CampaignComposerProps> = ({
         <div className="lg:col-span-2 space-y-5">
           {/* 4. WhatsApp Preview Bubble */}
           <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900">
-            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 mb-3 flex items-center gap-1.5">
-              <Eye className="h-4 w-4 text-emerald-600" />
-              4. Campaign Preview (WhatsApp)
-            </h3>
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+              <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                <Eye className="h-4 w-4 text-emerald-600" />
+                4. Campaign Preview (WhatsApp)
+              </h3>
+              {recipientsList.length > 0 && (
+                <div className="flex items-center gap-1.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setPreviewIdx((i) => (i - 1 + recipientsList.length) % recipientsList.length)}
+                    className="rounded border border-slate-200 px-1.5 py-0.5 font-semibold text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300"
+                  >
+                    &lt; Prev
+                  </button>
+                  <span className="font-mono text-slate-500">
+                    #{safePreviewIdx + 1}/{recipientsList.length}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setPreviewIdx((i) => (i + 1) % recipientsList.length)}
+                    className="rounded border border-slate-200 px-1.5 py-0.5 font-semibold text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300"
+                  >
+                    Next &gt;
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {previewCustomer && (
+              <p className="mb-2 text-[11px] text-slate-500 dark:text-slate-400">
+                Auto-filled recipient: <strong className="text-slate-800 dark:text-slate-200">{previewCustomer.customer_name}</strong>{' '}
+                (<span className="font-mono">{previewCustomer.normalized_phone}</span>)
+              </p>
+            )}
 
             <div className="rounded-xl bg-[#efeae2] dark:bg-slate-950 p-4 border border-slate-200 dark:border-slate-800">
               <div className="max-w-xs rounded-xl bg-white dark:bg-slate-800 p-3 shadow-sm border border-slate-200/70 dark:border-slate-700">
@@ -330,7 +428,7 @@ export const CampaignComposer: React.FC<CampaignComposerProps> = ({
                 <div className="text-xs text-slate-800 dark:text-slate-100 whitespace-pre-wrap leading-relaxed">
                   <p className="font-semibold">Hello {sampleName},</p>
                   <p className="mt-2">
-                    {messageText.trim() || (
+                    {collapsedMessagePreview || (
                       <span className="italic text-slate-400">
                         Your promotional message will appear here...
                       </span>
@@ -344,7 +442,7 @@ export const CampaignComposer: React.FC<CampaignComposerProps> = ({
                 </div>
                 <div className="mt-2 pt-1.5 border-t border-slate-100 dark:border-slate-700 flex items-center justify-between text-[10px] text-slate-400">
                   <span>Reply STOP to unsubscribe</span>
-                  <span>Template: Marketing</span>
+                  <span>{uploadedMedia ? '1 Msg: Img + Text' : 'Marketing Template'}</span>
                 </div>
               </div>
             </div>
@@ -364,7 +462,7 @@ export const CampaignComposer: React.FC<CampaignComposerProps> = ({
                       : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
                   }`}
                 >
-                  {readiness.effective_provider === 'meta' ? 'META LIVE' : 'MOCK MODE'}
+                  {readiness.effective_provider === 'meta' ? 'LIVE META API' : 'PRE-LAUNCH TEST MODE'}
                 </span>
               </div>
 
@@ -406,7 +504,7 @@ export const CampaignComposer: React.FC<CampaignComposerProps> = ({
       </div>
 
       {/* 5. RECIPIENT SUMMARY */}
-      <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-slate-900 space-y-4">
+      <div id="recipient-summary-section" className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-slate-900 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
             <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">

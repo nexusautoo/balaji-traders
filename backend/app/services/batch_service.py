@@ -134,6 +134,16 @@ class BatchService:
                     "created_at": latest.created_at,
                 }
 
+            sample_recipients = []
+            for pos, c in enumerate(batch_list[:3], start=1):
+                v = get_customer_validation(c)
+                sample_recipients.append({
+                    "batch_position": c.batch_position or pos,
+                    "customer_name": c.customer_name,
+                    "normalized_phone": v["normalized_phone"],
+                    "validation_status": v["validation_status"],
+                })
+
             cards.append({
                 "batch_day": day,
                 "batch_number": idx + 1,
@@ -142,6 +152,9 @@ class BatchService:
                 "valid_customers": valid_count,
                 "invalid_customers": invalid_count,
                 "opted_out_customers": opted_out_count,
+                "first_customer_name": batch_list[0].customer_name if batch_list else None,
+                "last_customer_name": batch_list[-1].customer_name if batch_list else None,
+                "sample_recipients": sample_recipients,
                 "sent_this_week": day in sent_this_week_days,
                 "latest_campaign": latest_summary,
             })

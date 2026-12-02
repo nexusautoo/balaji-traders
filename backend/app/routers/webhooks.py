@@ -34,7 +34,7 @@ async def process_whatsapp_webhook(
     raw_body = await request.body()
 
     cfg = get_effective_whatsapp_config(db)
-    if cfg["effective_provider"] == "meta" and is_meta_app_secret_configured():
+    if cfg["effective_provider"] == "meta" and is_meta_app_secret_configured(db):
         sig_header = request.headers.get("X-Hub-Signature-256", "")
         provider = get_whatsapp_provider(db)
         if not provider.verify_webhook_signature(raw_body, sig_header):

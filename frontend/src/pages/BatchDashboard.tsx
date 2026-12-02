@@ -1,10 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../services/api';
 import { useAuth } from '../contexts/AuthContext';
-import { BatchCard, BatchDay, BatchesOverviewResponse, CampaignReadiness } from '../types';
+import {
+  BatchCard, BatchDay, BatchRecipientItem, BatchesOverviewResponse, CampaignReadiness
+} from '../types';
+import { Modal } from '../components/Modal';
 import {
   Send, Users, CheckCircle2, Clock, Radio,
-  AlertTriangle, Eye, CalendarCheck2
+  AlertTriangle, Eye, CalendarCheck2, UploadCloud, List, XCircle, Search
 } from 'lucide-react';
 
 interface BatchDashboardProps {
@@ -23,6 +26,47 @@ export const BatchDashboard: React.FC<BatchDashboardProps> = ({
   const [overview, setOverview] = useState<BatchesOverviewResponse | null>(null);
   const [readiness, setReadiness] = useState<CampaignReadiness | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+  const [isUploading, setIsUploading] = useState(false);
+
+  const [inspectDay, setInspectDay] = useState<BatchDay | null>(null);
+  const [inspectRecipients, setInspectRecipients] = useState<BatchRecipientItem[]>([]);
+  const [inspectLoading, setInspectLoading] = useState(false);
+  const [inspectSearch, setInspectSearch] = useState('');
+
+  const handleDirectImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (!e.target.files || e.target.files.length === 0) return;
+    const file = e.target.files[0];
+    setIsUploading(true);
+    const formData = new FormData();
+    formData.append('file', file);
+    try {
+      const res = await api.importBatchCustomers(formData);
+      triggerToast(
+        `Loaded ${res.total_customers_in_db} customer(s) across 6 weekday batches (${res.imported_count} newly imported).`,
+        'success'
+      );
+      loadData();
+    } catch (err: any) {
+      triggerToast(err?.message || 'Customer import failed', 'error');
+    } finally {
+      setIsUploading(false);
+      e.target.value = '';
+    }
+  };
+
+  const openBatchModal = async (day: BatchDay) => {
+    setInspectDay(day);
+    setInspectSearch('');
+    setInspectLoading(true);
+    try {
+      const res = await api.getBatchRecipients(day);
+      setInspectRecipients(res.recipients || []);
+    } catch (err: any) {
+      triggerToast(err?.message || 'Failed to load batch recipients', 'error');
+    } finally {
+      setInspectLoading(false);
+    }
+  };
 
   const loadData = async () => {
     setIsLoading(true);
@@ -72,7 +116,7 @@ export const BatchDashboard: React.FC<BatchDashboardProps> = ({
                     : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
                 }`}
               >
-                {readiness?.effective_provider === 'meta' ? 'META CLOUD API' : 'MOCK SIMULATION MODE'}
+                {readiness?.effective_provider === 'meta' ? 'LIVE META WHATSAPP API' : 'PRE-LAUNCH TEST MODE'}
               </span>
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
@@ -91,14 +135,32 @@ export const BatchDashboard: React.FC<BatchDashboardProps> = ({
 
       {/* Empty DB Notice if 0 customers */}
       {overview.total_customers_in_db === 0 && (
-        <div className="rounded-xl border border-amber-200 bg-amber-50 p-5 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200 flex items-start gap-3">
-          <AlertTriangle className="h-5 w-5 shrink-0 text-amber-600" />
-          <div>
-            <p className="font-bold text-sm">No customer records loaded in this database yet.</p>
-            <p className="mt-1">
-              Log in as Super Admin and upload your customer Excel/CSV in <strong>Customer Batches</strong> (or run the customer import script) to populate the 6 weekday batches of 150 customers each.
-            </p>
+        <div className="rounded-xl border border-amber-200 bg-amber-50 p-5 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200 flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="h-5 w-5 shrink-0 text-amber-600" />
+            <div>
+              <p className="font-bold text-sm">No customer records loaded in this database yet.</p>
+              <p className="mt-1">
+                {isSuperAdmin
+                  ? 'Upload your balajidata.xlsx or CSV file right now to divide customers into the 6 weekday batches of 150 each.'
+                  : 'Ask Nexus Solutions (Super Admin) to import the customer database into the 6 weekday batches.'}
+              </p>
+            </div>
           </div>
+
+          {isSuperAdmin && (
+            <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg bg-amber-600 px-4 py-2 text-xs font-bold text-white shadow-sm hover:bg-amber-500 transition">
+              <UploadCloud className="h-4 w-4" />
+              <span>{isUploading ? 'Importing...' : 'Upload balajidata.xlsx Now'}</span>
+              <input
+                type="file"
+                accept=".xlsx,.xls,.csv"
+                onChange={handleDirectImport}
+                disabled={isUploading}
+                className="hidden"
+              />
+            </label>
+          )}
         </div>
       )}
 
@@ -143,22 +205,57 @@ export const BatchDashboard: React.FC<BatchDashboardProps> = ({
                 </div>
 
                 {/* Batch Composition Summary */}
-                <div className="mt-4 flex items-center gap-3 text-xs text-slate-600 dark:text-slate-400">
-                  <span className="inline-flex items-center gap-1">
-                    <Users className="h-3.5 w-3.5 text-slate-400" />
-                    <strong className="text-slate-900 dark:text-white">{card.valid_customers}</strong> Valid
-                  </span>
-                  {card.invalid_customers > 0 && (
-                    <span className="text-amber-600 dark:text-amber-400 font-medium">
-                      &bull; {card.invalid_customers} Invalid Phone
+                <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400">
+                  <div className="flex items-center gap-3">
+                    <span className="inline-flex items-center gap-1">
+                      <Users className="h-3.5 w-3.5 text-slate-400" />
+                      <strong className="text-slate-900 dark:text-white">{card.valid_customers}</strong> Valid
                     </span>
-                  )}
-                  {card.opted_out_customers > 0 && (
-                    <span className="text-slate-500">
-                      &bull; {card.opted_out_customers} Opted Out
-                    </span>
+                    {card.invalid_customers > 0 && (
+                      <span className="text-amber-600 dark:text-amber-400 font-medium">
+                        &bull; {card.invalid_customers} Invalid Phone
+                      </span>
+                    )}
+                    {card.opted_out_customers > 0 && (
+                      <span className="text-slate-500">
+                        &bull; {card.opted_out_customers} Opted Out
+                      </span>
+                    )}
+                  </div>
+                  {card.total_customers > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => openBatchModal(card.batch_day)}
+                      className="inline-flex items-center gap-1 text-[11px] font-bold text-blue-600 hover:underline dark:text-blue-400"
+                    >
+                      <List className="h-3 w-3" />
+                      <span>View {card.total_customers} Data</span>
+                    </button>
                   )}
                 </div>
+
+                {/* Live Loaded Data Preview on Card */}
+                {card.sample_recipients && card.sample_recipients.length > 0 && (
+                  <div className="mt-3 rounded-xl border border-slate-200/80 bg-slate-50/70 p-2.5 text-[11px] dark:border-slate-800 dark:bg-slate-800/40 space-y-1">
+                    <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                      <span>Loaded Batch Preview</span>
+                      <span>#{card.sample_recipients[0].batch_position}&ndash;#{card.total_customers}</span>
+                    </div>
+                    {card.sample_recipients.slice(0, 2).map((sr) => (
+                      <div key={sr.batch_position} className="flex items-center justify-between gap-2 truncate">
+                        <span className="truncate text-slate-700 dark:text-slate-200 font-medium">
+                          <span className="text-slate-400 font-mono">#{sr.batch_position}</span> {sr.customer_name}
+                        </span>
+                        <span className="font-mono text-[10px] text-slate-500 shrink-0">{sr.normalized_phone}</span>
+                      </div>
+                    ))}
+                    {card.last_customer_name && (
+                      <div className="text-[10px] text-slate-400 truncate pt-0.5 border-t border-slate-200/60 dark:border-slate-700/60">
+                        Ends at #{card.total_customers}: <span className="font-semibold text-slate-600 dark:text-slate-300">{card.last_customer_name}</span>
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* Current / Latest Campaign Stats */}
                 <div className="mt-4 grid grid-cols-3 gap-2 rounded-xl bg-slate-50 p-3 border border-slate-100 dark:bg-slate-800/60 dark:border-slate-800">
@@ -245,6 +342,79 @@ export const BatchDashboard: React.FC<BatchDashboardProps> = ({
           );
         })}
       </div>
+
+      {/* Inspect Loaded Batch Recipients Modal */}
+      <Modal
+        isOpen={inspectDay !== null}
+        onClose={() => setInspectDay(null)}
+        title={`${inspectDay || ''} Batch Customer List (${inspectRecipients.length} Loaded)`}
+        subtitle="Verified database records assigned permanently to this weekday"
+        maxWidth="3xl"
+      >
+        <div className="space-y-3">
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+            <input
+              type="text"
+              value={inspectSearch}
+              onChange={(e) => setInspectSearch(e.target.value)}
+              placeholder="Search customer name or phone..."
+              className="w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-8 pr-3 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+            />
+          </div>
+
+          <div className="overflow-x-auto max-h-96 rounded-xl border border-slate-200 dark:border-slate-800">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-50 text-slate-600 dark:bg-slate-800 dark:text-slate-300 sticky top-0">
+                <tr>
+                  <th className="px-3 py-2 font-semibold">#</th>
+                  <th className="px-3 py-2 font-semibold">Customer Name</th>
+                  <th className="px-3 py-2 font-semibold">WhatsApp Number</th>
+                  <th className="px-3 py-2 font-semibold">Status</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-slate-700 dark:text-slate-300">
+                {inspectLoading ? (
+                  <tr>
+                    <td colSpan={4} className="py-8 text-center text-slate-400">
+                      Loading batch customers...
+                    </td>
+                  </tr>
+                ) : (
+                  inspectRecipients
+                    .filter((r) => {
+                      if (!inspectSearch.trim()) return true;
+                      const q = inspectSearch.trim().toLowerCase();
+                      return (
+                        r.customer_name.toLowerCase().includes(q) ||
+                        r.normalized_phone.toLowerCase().includes(q) ||
+                        r.original_mobile.toLowerCase().includes(q)
+                      );
+                    })
+                    .map((r) => (
+                      <tr key={r.id}>
+                        <td className="px-3 py-2 font-mono text-slate-400">{r.batch_position}</td>
+                        <td className="px-3 py-2 font-semibold text-slate-900 dark:text-white">{r.customer_name}</td>
+                        <td className="px-3 py-2 font-mono">{r.normalized_phone}</td>
+                        <td className="px-3 py-2">
+                          {r.validation_status === 'VALID' ? (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-bold text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">
+                              <CheckCircle2 className="h-3 w-3" /> VALID
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 px-2 py-0.5 text-[10px] font-bold text-rose-700 dark:bg-rose-950 dark:text-rose-300">
+                              <XCircle className="h-3 w-3" /> {r.validation_status}
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 };

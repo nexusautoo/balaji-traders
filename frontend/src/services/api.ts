@@ -176,4 +176,20 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(data),
     }),
+
+  testMetaConnection: () =>
+    request<any>('/settings/test-meta', { method: 'POST' }),
+
+  syncMetaTemplates: () =>
+    request<any>('/settings/sync-meta-templates', { method: 'POST' }),
+
+  sendSingleTestMessage: (payload: {
+    phone_number: string;
+    message_text: string;
+    media_id?: number | null;
+  }) =>
+    request<any>('/settings/test-send', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };

@@ -68,6 +68,13 @@ class BatchLatestCampaignSummary(BaseModel):
     created_at: datetime
 
 
+class BatchCardSampleRecipient(BaseModel):
+    batch_position: int
+    customer_name: str
+    normalized_phone: str
+    validation_status: str
+
+
 class BatchCardResponse(BaseModel):
     batch_day: str
     batch_number: int
@@ -76,6 +83,9 @@ class BatchCardResponse(BaseModel):
     valid_customers: int
     invalid_customers: int
     opted_out_customers: int
+    first_customer_name: Optional[str] = None
+    last_customer_name: Optional[str] = None
+    sample_recipients: List[BatchCardSampleRecipient] = []
     sent_this_week: bool
     latest_campaign: Optional[BatchLatestCampaignSummary] = None
 

@@ -141,11 +141,9 @@ def init_database():
                 is_active=True
             ))
 
-        # 4. Seed System Settings (manual campaign defaults only — no automatic schedules)
+        # 4. Seed non-secret Business Defaults & Clean Legacy Mock Placeholders
+        # Keep whatsapp_provider / phone_number_id / waba_id driven cleanly by env unless explicitly saved with real values
         defaults = {
-            "whatsapp_provider": settings.WHATSAPP_PROVIDER or "mock",
-            "whatsapp_phone_number_id": settings.WHATSAPP_PHONE_NUMBER_ID or "mock_phone_number_id",
-            "whatsapp_business_account_id": settings.WHATSAPP_ACCOUNT_ID or "mock_waba_id",
             "promo_text_template_name": "balaji_promo_text",
             "promo_image_template_name": "balaji_promo_image",
             "promo_template_language": "en",
@@ -157,6 +155,20 @@ def init_database():
         for k, v in defaults.items():
             if not db.query(SystemSetting).filter(SystemSetting.key == k).first():
                 db.add(SystemSetting(key=k, value=v, description=f"Configuration for {k}"))
+
+        # If legacy DB still holds placeholder values while real Render/.env vars are set, clear placeholders so env wins cleanly
+        for pkey, placeholders in (
+            ("whatsapp_phone_number_id", {"mock_phone_number_id", "109876543210123", "your_meta_phone_number_id_here"}),
+            ("whatsapp_business_account_id", {"mock_waba_id", "987654321098765", "your_whatsapp_business_account_id_here"}),
+        ):
+            row = db.query(SystemSetting).filter(SystemSetting.key == pkey).first()
+            if row and (row.value or "").strip() in placeholders:
+                db.delete(row)
+
+        if (settings.WHATSAPP_PROVIDER or "").strip().lower() == "meta":
+            prov_row = db.query(SystemSetting).filter(SystemSetting.key == "whatsapp_provider").first()
+            if prov_row and (prov_row.value or "").strip().lower() == "mock":
+                prov_row.value = "meta"
 
         db.commit()
 

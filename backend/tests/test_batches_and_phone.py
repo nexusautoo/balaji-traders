@@ -76,6 +76,9 @@ def test_900_customers_six_batches_of_150(client, admin_headers, owner_headers):
         card = ov["batches"][idx]
         assert card["batch_day"] == day
         assert card["total_customers"] == 150
+        assert card["first_customer_name"] == f"Party {idx * 150 + 1:03d}"
+        assert card["last_customer_name"] == f"Party {(idx + 1) * 150:03d}"
+        assert len(card["sample_recipients"]) == 3
 
     # Verify batch 1 (Monday) contains Customers 1..150 and batch 2 (Tuesday) contains 151..300
     mon_res = client.get("/api/batches/MONDAY/recipients", headers=owner_headers).json()

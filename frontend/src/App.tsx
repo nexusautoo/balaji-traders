@@ -40,6 +40,7 @@ const MainApp: React.FC = () => {
   const [notifications, setNotifications] = useState<SystemNotification[]>([]);
   const [isNotifOpen, setIsNotifOpen] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
+  const [refreshTick, setRefreshTick] = useState(0);
 
   const isSuperAdmin = user?.role === 'SUPER_ADMIN';
 
@@ -195,14 +196,17 @@ const MainApp: React.FC = () => {
         <Navbar
           pageTitle={pageTitle}
           notifications={notifications}
-          onRefresh={fetchNotifications}
+          onRefresh={() => {
+            fetchNotifications();
+            setRefreshTick((t) => t + 1);
+          }}
           onOpenNotifications={() => setIsNotifOpen(true)}
           currentTab={currentTab}
           onSelectTab={setCurrentTab}
         />
 
         <main className="flex-1 overflow-y-auto p-4 sm:p-6">
-          <div className="max-w-7xl mx-auto w-full">
+          <div key={refreshTick} className="max-w-7xl mx-auto w-full">
             {renderContent()}
           </div>
         </main>

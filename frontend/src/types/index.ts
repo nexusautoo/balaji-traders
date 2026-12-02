@@ -30,6 +30,13 @@ export interface BatchLatestCampaignSummary {
   created_at: string;
 }
 
+export interface BatchSampleRecipient {
+  batch_position: number;
+  customer_name: string;
+  normalized_phone: string;
+  validation_status: 'VALID' | 'INVALID_PHONE' | 'OPTED_OUT';
+}
+
 export interface BatchCard {
   batch_day: BatchDay;
   batch_number: number;
@@ -38,6 +45,9 @@ export interface BatchCard {
   valid_customers: number;
   invalid_customers: number;
   opted_out_customers: number;
+  first_customer_name?: string | null;
+  last_customer_name?: string | null;
+  sample_recipients?: BatchSampleRecipient[];
   sent_this_week: boolean;
   latest_campaign?: BatchLatestCampaignSummary | null;
 }
@@ -87,6 +97,7 @@ export interface CampaignReadiness {
   effective_provider: 'mock' | 'meta';
   meta_token_configured: boolean;
   phone_number_id_configured: boolean;
+  waba_id_configured?: boolean;
   text_template_name: string;
   text_template_approved: boolean;
   image_template_name: string;

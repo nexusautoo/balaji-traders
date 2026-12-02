@@ -1,7 +1,10 @@
 import React, { useState, useEffect } from 'react';
 import { api } from '../../services/api';
 import { MessageTemplate } from '../../types';
-import { Radio, Save, Lock, HardDrive, ShieldAlert, CheckCircle2, FileText } from 'lucide-react';
+import {
+  Radio, Save, Lock, HardDrive, ShieldAlert, CheckCircle2,
+  FileText, RefreshCw, Send, PlugZap
+} from 'lucide-react';
 
 interface SettingsViewProps {
   triggerToast: (msg: string, type?: 'success' | 'error') => void;
@@ -9,11 +12,19 @@ interface SettingsViewProps {
 
 export const SettingsView: React.FC<SettingsViewProps> = ({ triggerToast }) => {
   const [settingsData, setSettingsData] = useState<Record<string, string>>({});
+  const [apiTokenInput, setApiTokenInput] = useState('');
+  const [appSecretInput, setAppSecretInput] = useState('');
   const [diagnostics, setDiagnostics] = useState<any>(null);
   const [templates, setTemplates] = useState<MessageTemplate[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
+  const [isTestingMeta, setIsTestingMeta] = useState(false);
+  const [isSyncingTemplates, setIsSyncingTemplates] = useState(false);
   const [isBackingUp, setIsBackingUp] = useState(false);
+
+  const [testPhone, setTestPhone] = useState('');
+  const [testMsg, setTestMsg] = useState('Balaji Traders wholesale offer test message.');
+  const [isSendingTest, setIsSendingTest] = useState(false);
 
   const [currPassword, setCurrPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -61,13 +72,63 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ triggerToast }) => {
     e.preventDefault();
     setIsSaving(true);
     try {
-      await api.updateSettings(settingsData);
-      triggerToast('WhatsApp API settings updated!', 'success');
+      const payload: Record<string, string> = { ...settingsData };
+      if (apiTokenInput.trim()) {
+        payload.whatsapp_api_token = apiTokenInput.trim();
+      }
+      if (appSecretInput.trim()) {
+        payload.whatsapp_app_secret = appSecretInput.trim();
+      }
+      await api.updateSettings(payload);
+      setApiTokenInput('');
+      setAppSecretInput('');
+      triggerToast('WhatsApp API settings saved securely!', 'success');
       fetchSettings();
     } catch (err: any) {
       triggerToast(err.message || 'Failed to update settings', 'error');
     } finally {
       setIsSaving(false);
+    }
+  };
+
+  const handleTestMetaConnection = async () => {
+    setIsTestingMeta(true);
+    try {
+      const res = await api.testMetaConnection();
+      triggerToast(res.message || 'Connection test finished', res.success ? 'success' : 'error');
+    } catch (err: any) {
+      triggerToast(err?.message || 'Meta connection test failed', 'error');
+    } finally {
+      setIsTestingMeta(false);
+    }
+  };
+
+  const handleSyncMetaTemplates = async () => {
+    setIsSyncingTemplates(true);
+    try {
+      const res = await api.syncMetaTemplates();
+      triggerToast(res.message || 'Templates synced from Meta!', 'success');
+      fetchSettings();
+    } catch (err: any) {
+      triggerToast(err?.message || 'Failed to sync Meta templates', 'error');
+    } finally {
+      setIsSyncingTemplates(false);
+    }
+  };
+
+  const handleSendSingleTest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setIsSendingTest(true);
+    try {
+      const res = await api.sendSingleTestMessage({
+        phone_number: testPhone.trim(),
+        message_text: testMsg.trim(),
+      });
+      triggerToast(res.message || '1 test message sent!', 'success');
+    } catch (err: any) {
+      triggerToast(err?.message || 'Single test send failed', 'error');
+    } finally {
+      setIsSendingTest(false);
     }
   };
 
@@ -133,7 +194,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ triggerToast }) => {
                     : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
                 }`}
               >
-                Active: {diagnostics.effective_provider.toUpperCase()}
+                {diagnostics.effective_provider === 'meta' ? 'LIVE META API' : 'PRE-LAUNCH TEST MODE'}
               </span>
               <span className="rounded-full bg-slate-100 px-2.5 py-0.5 font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
                 DB: {diagnostics.database_backend?.toUpperCase()}
@@ -153,11 +214,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ triggerToast }) => {
             )}
           </div>
 
+          <div className="mt-3 grid grid-cols-2 sm:grid-cols-5 gap-2 text-[11px]">
+            <div className={`rounded-lg px-2.5 py-1.5 border ${diagnostics.meta_token_configured ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:bg-emerald-950/30 dark:border-emerald-900 dark:text-emerald-300' : 'border-slate-200 bg-slate-50 text-slate-600 dark:bg-slate-800 dark:border-slate-700 dark:text-slate-400'}`}>
+              Token: <strong>{diagnostics.meta_token_configured ? 'Ready' : 'Missing'}</strong>
+            </div>
+            <div className={`rounded-lg px-2.5 py-1.5 border ${diagnostics.phone_number_id_configured ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:bg-emerald-950/30 dark:border-emerald-900 dark:text-emerald-300' : 'border-slate-200 bg-slate-50 text-slate-600 dark:bg-slate-800 dark:border-slate-700 dark:text-slate-400'}`}>
+              Phone ID: <strong>{diagnostics.phone_number_id_configured ? 'Ready' : 'Missing'}</strong>
+            </div>
+            <div className={`rounded-lg px-2.5 py-1.5 border ${diagnostics.waba_id_configured ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:bg-emerald-950/30 dark:border-emerald-900 dark:text-emerald-300' : 'border-slate-200 bg-slate-50 text-slate-600 dark:bg-slate-800 dark:border-slate-700 dark:text-slate-400'}`}>
+              WABA ID: <strong>{diagnostics.waba_id_configured ? 'Ready' : 'Missing'}</strong>
+            </div>
+            <div className={`rounded-lg px-2.5 py-1.5 border ${diagnostics.text_template_approved ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:bg-emerald-950/30 dark:border-emerald-900 dark:text-emerald-300' : 'border-amber-200 bg-amber-50 text-amber-800 dark:bg-amber-950/30 dark:border-amber-900 dark:text-amber-300'}`}>
+              Text Template: <strong>{diagnostics.text_template_approved ? 'Approved' : 'Pending'}</strong>
+            </div>
+            <div className={`rounded-lg px-2.5 py-1.5 border ${diagnostics.image_template_approved ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:bg-emerald-950/30 dark:border-emerald-900 dark:text-emerald-300' : 'border-amber-200 bg-amber-50 text-amber-800 dark:bg-amber-950/30 dark:border-amber-900 dark:text-amber-300'}`}>
+              Image Template: <strong>{diagnostics.image_template_approved ? 'Approved' : 'Pending'}</strong>
+            </div>
+          </div>
+
           {diagnostics.requested_provider === 'meta' && !diagnostics.meta_token_configured && (
             <div className="mt-3 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-2.5 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
               <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5" />
               <span>
-                Meta provider is selected, but <code className="font-mono font-bold">WHATSAPP_API_TOKEN</code> is not configured in backend environment variables. Running safely in Mock mode until configured.
+                Live Meta mode is selected, but the Meta Access Token is not saved yet. Enter it below or set <code className="font-mono font-bold">WHATSAPP_API_TOKEN</code> on Render.
               </span>
             </div>
           )}
@@ -166,24 +245,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ triggerToast }) => {
 
       {/* WhatsApp Meta Cloud API Settings */}
       <form onSubmit={handleSave} className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-slate-900 space-y-4">
-        <div className="flex items-center gap-2 border-b border-slate-100 pb-3 dark:border-slate-800">
-          <Radio className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />
-          <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-            Official WhatsApp Business Cloud API Configuration
-          </h3>
+        <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3 dark:border-slate-800">
+          <div className="flex items-center gap-2">
+            <Radio className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+              Official Meta WhatsApp Cloud API Credentials
+            </h3>
+          </div>
+          <span className="text-[11px] text-slate-400 font-mono">
+            Webhook: /api/webhooks/whatsapp
+          </span>
         </div>
 
         <div>
           <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
-            Active Messaging Provider
+            Active Messaging Mode
           </label>
           <select
             value={settingsData.whatsapp_provider || 'mock'}
             onChange={(e) => setSettingsData({ ...settingsData, whatsapp_provider: e.target.value })}
             className="mt-1 w-full rounded-md border border-slate-300 p-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
           >
-            <option value="mock">MOCK PROVIDER (Safe Testing Mode)</option>
-            <option value="meta">META CLOUD API (Live WhatsApp Production Mode)</option>
+            <option value="mock">SANDBOX TEST MODE (Pre-Launch — No Real WhatsApp Charges)</option>
+            <option value="meta">LIVE META WHATSAPP CLOUD API (Production Sending)</option>
           </select>
         </div>
 
@@ -196,6 +280,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ triggerToast }) => {
               type="text"
               value={settingsData.whatsapp_phone_number_id || ''}
               onChange={(e) => setSettingsData({ ...settingsData, whatsapp_phone_number_id: e.target.value })}
+              placeholder="Paste Meta Phone Number ID"
               className="mt-1 w-full rounded-md border border-slate-300 p-2 text-xs font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
             />
           </div>
@@ -208,6 +293,35 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ triggerToast }) => {
               type="text"
               value={settingsData.whatsapp_business_account_id || ''}
               onChange={(e) => setSettingsData({ ...settingsData, whatsapp_business_account_id: e.target.value })}
+              placeholder="Paste Meta WABA ID"
+              className="mt-1 w-full rounded-md border border-slate-300 p-2 text-xs font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+            />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+              Meta System User Access Token (Write-Only)
+            </label>
+            <input
+              type="password"
+              value={apiTokenInput}
+              onChange={(e) => setApiTokenInput(e.target.value)}
+              placeholder={diagnostics?.meta_token_configured ? 'Saved on server (leave blank to keep)' : 'Paste permanent EAAG... access token'}
+              className="mt-1 w-full rounded-md border border-slate-300 p-2 text-xs font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+              Meta App Secret for Webhooks (Write-Only)
+            </label>
+            <input
+              type="password"
+              value={appSecretInput}
+              onChange={(e) => setAppSecretInput(e.target.value)}
+              placeholder={diagnostics?.meta_app_secret_configured ? 'Saved on server (leave blank to keep)' : 'Paste Meta App Secret'}
               className="mt-1 w-full rounded-md border border-slate-300 p-2 text-xs font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
             />
           </div>
@@ -249,7 +363,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ triggerToast }) => {
           </div>
         </div>
 
-        <div className="flex justify-end pt-2">
+        <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
+          <button
+            type="button"
+            onClick={handleTestMetaConnection}
+            disabled={isTestingMeta || isLoading}
+            className="flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+          >
+            <PlugZap className="h-4 w-4 text-emerald-600" />
+            <span>{isTestingMeta ? 'Checking...' : 'Verify Meta Connection (Free)'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleSyncMetaTemplates}
+            disabled={isSyncingTemplates || isLoading}
+            className="flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+          >
+            <RefreshCw className={`h-4 w-4 text-blue-600 ${isSyncingTemplates ? 'animate-spin' : ''}`} />
+            <span>{isSyncingTemplates ? 'Syncing...' : 'Sync Meta Templates'}</span>
+          </button>
           <button
             type="submit"
             disabled={isSaving || isLoading}
@@ -257,6 +389,52 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ triggerToast }) => {
           >
             <Save className="h-4 w-4" />
             <span>{isSaving ? 'Saving...' : 'Save WhatsApp Settings'}</span>
+          </button>
+        </div>
+      </form>
+
+      {/* Send 1 Test Message Before Sending to 150 Customers */}
+      <form onSubmit={handleSendSingleTest} className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-slate-900 space-y-4">
+        <div className="flex items-center gap-2 border-b border-slate-100 pb-3 dark:border-slate-800">
+          <Send className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />
+          <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+            Safe 1-Phone Live Test (Verify Before Sending to 150 Customers)
+          </h3>
+        </div>
+        <p className="text-xs text-slate-500 dark:text-slate-400">
+          Sends <strong>only 1 message</strong> to your own WhatsApp number using the active mode ({diagnostics?.effective_provider?.toUpperCase() || 'TEST'}) so you can confirm template formatting without billing 150 contacts.
+        </p>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">Your Test Mobile Number *</label>
+            <input
+              type="text"
+              required
+              value={testPhone}
+              onChange={(e) => setTestPhone(e.target.value)}
+              placeholder="e.g. 9876543210"
+              className="mt-1 w-full rounded-md border border-slate-300 p-2 text-xs font-mono text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+            />
+          </div>
+          <div className="sm:col-span-2">
+            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">Test Promo Message *</label>
+            <input
+              type="text"
+              required
+              value={testMsg}
+              onChange={(e) => setTestMsg(e.target.value)}
+              className="mt-1 w-full rounded-md border border-slate-300 p-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+            />
+          </div>
+        </div>
+        <div className="flex justify-end">
+          <button
+            type="submit"
+            disabled={isSendingTest}
+            className="flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white shadow-sm hover:bg-emerald-500 disabled:opacity-50"
+          >
+            <Send className="h-3.5 w-3.5" />
+            <span>{isSendingTest ? 'Sending 1 Test...' : 'Send 1 Test Message'}</span>
           </button>
         </div>
       </form>

@@ -245,3 +245,57 @@ def test_meta_readiness_requires_approved_template_in_live_mode(client, admin_he
     # Restore mock mode & approved flag for clean test state
     client.put("/api/settings", json={"whatsapp_provider": "mock"}, headers=admin_headers)
     client.put(f"/api/templates/{img_tmpl['id']}", json={"approval_status": "APPROVED"}, headers=admin_headers)
+
+
+def test_secret_token_redaction_and_single_test_send_rbac(client, admin_headers, owner_headers):
+    # Write-only Meta token & app secret saved via Super Admin must NEVER come back in GET /api/settings
+    put_res = client.put(
+        "/api/settings",
+        json={
+            "whatsapp_api_token": "EAAG_TEST_SECRET_TOKEN_XYZ",
+            "whatsapp_app_secret": "TEST_APP_SECRET_XYZ",
+            "whatsapp_phone_number_id": "123456789012345",
+        },
+        headers=admin_headers,
+    )
+    assert put_res.status_code == 200
+
+    get_res = client.get("/api/settings", headers=admin_headers)
+    assert get_res.status_code == 200
+    settings_json = get_res.json()
+    assert "whatsapp_api_token" not in settings_json
+    assert "whatsapp_app_secret" not in settings_json
+    assert settings_json["whatsapp_phone_number_id"] == "123456789012345"
+
+    diag = client.get("/api/settings/diagnostics", headers=admin_headers).json()
+    assert diag["meta_token_configured"] is True
+    assert diag["meta_app_secret_configured"] is True
+    assert diag["phone_number_id_configured"] is True
+
+    # Business Owner must get 403 on single test send
+    owner_test = client.post(
+        "/api/settings/test-send",
+        json={"phone_number": "9876543210", "message_text": "Hello"},
+        headers=owner_headers,
+    )
+    assert owner_test.status_code == 403
+
+    # Super Admin can send 1 test message safely
+    admin_test = client.post(
+        "/api/settings/test-send",
+        json={"phone_number": "9876543210", "message_text": "Single test promo"},
+        headers=admin_headers,
+    )
+    assert admin_test.status_code == 200
+    assert admin_test.json()["phone_number"] == "919876543210"
+
+    # Clean up test token & phone id in test DB
+    client.put(
+        "/api/settings",
+        json={
+            "whatsapp_api_token": "mock_token",
+            "whatsapp_app_secret": "mock_app_secret",
+            "whatsapp_phone_number_id": "mock_phone_number_id",
+        },
+        headers=admin_headers,
+    )

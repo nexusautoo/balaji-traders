@@ -63,48 +63,51 @@ Open **`http://localhost:5173`** in your browser.
 
 | Role | Username | Default Password | Access Scope |
 | :--- | :--- | :--- | :--- |
-| **Super Admin** | `nexus_admin` | `AdminPassword@2026` | 6-Day Batches, Compose & Send, Campaign History, Customer Batches Import, WhatsApp API & Template Settings, Password Resets |
-| **Business Owner** | `balaji_owner` | `BalajiOwner@2026` | 6-Day Batches, Compose & Send, Campaign History, Account Info |
+| **Super Admin** | `nexus_admin` | `AdminPassword@2026` | 6-Day Batches, Compose & Send, Live Progress & Retry, Campaign History, Customer Batches Import, Meta API Setup & Single-Phone Test |
+| **Business Owner** | `balaji_owner` | `BalajiOwner@2026` | **Read-Only Portal**: View 6-Day Task Completion (`Task Done`/`Pending`), Delivery Reports & Campaign History (cannot send messages) |
 
 *(Change default passwords in production via Settings or environment variables.)*
 
 ---
 
-## 📱 Official Meta WhatsApp Cloud API Requirements
+## 📱 Going Live Tomorrow With Meta WhatsApp Cloud API (No Code Changes Needed)
 
-Promotional messages outside the 24-hour customer service window **must use Meta-approved Marketing templates**. Before switching from `MOCK` mode to live `META` mode:
+The official **Meta WhatsApp Business Cloud API** (`MetaWhatsAppCloudProvider`) is already active in the codebase. Pre-Launch Test Mode (`mock`) only prevents accidental sends before you receive Balaji Traders' credentials.
 
-1. **Create & Approve 2 Marketing Templates in Meta WhatsApp Manager:**
+When you receive the client's WhatsApp details tomorrow, you can enter them **directly in the Super Admin Portal (`WhatsApp & Admin`)** OR in Render Environment Variables:
+
+1. **Enter Meta Credentials in Super Admin &rarr; `WhatsApp & Admin` (or Render Env):**
+   - `Phone Number ID` (`WHATSAPP_PHONE_NUMBER_ID`)
+   - `WhatsApp Business Account (WABA) ID` (`WHATSAPP_ACCOUNT_ID`)
+   - `Meta System User Access Token` (`WHATSAPP_API_TOKEN`, stored write-only on the server)
+   - `Meta App Secret` (`WHATSAPP_APP_SECRET`, for webhook signature security)
+   - Switch **Active Messaging Mode** to **LIVE META WHATSAPP CLOUD API**.
+   - Click **Verify Meta Connection (Free)** to confirm Graph API connectivity.
+2. **Create & Approve the 2 Single-Billing Marketing Templates in Meta WhatsApp Manager:**
    - **Text-only template** (`balaji_promo_text`, Category: `MARKETING`, Language: `en`):
      - Header: None
      - Body: `Hello {{1}}, {{2}} Regards, BALAJI TRADERS`
      - Footer: `Reply STOP to unsubscribe`
-   - **Image + Text template** (`balaji_promo_image`, Category: `MARKETING`, Language: `en`):
+   - **Image + Text single message template** (`balaji_promo_image`, Category: `MARKETING`, Language: `en`):
      - Header: **Media &rarr; Image**
-     - Body: `Hello {{1}}, {{2}} Regards, BALAJI TRADERS`
+     - Body: `Hello {{1}}, {{2}} Regards, BALAJI TRADERS` *(sends image + text in **1 single API call** so you pay 1 message fee per customer, not 2)*
      - Footer: `Reply STOP to unsubscribe`
-2. **Set Live Meta Environment Variables on Render / Backend `.env`:**
-   - `WHATSAPP_PROVIDER=meta`
-   - `WHATSAPP_API_TOKEN=<your permanent System User access token>`
-   - `WHATSAPP_PHONE_NUMBER_ID=<your Meta Phone Number ID>`
-   - `WHATSAPP_ACCOUNT_ID=<your WABA ID>`
-   - `WHATSAPP_APP_SECRET=<your Meta App Secret>` (for webhook signature verification)
+   - Click **Sync Meta Templates** in `WhatsApp & Admin` to pull `APPROVED` status straight from Meta.
 3. **Configure Meta Webhook URL:**
-   - Callback URL: `https://<your-render-backend>.onrender.com/api/webhooks/whatsapp`
-   - Verify Token: `nexus_balaji_verify_token_2026` (or `WHATSAPP_WEBHOOK_VERIFY_TOKEN`)
-   - Subscribe to the `messages` field so delivery (`sent`, `delivered`, `read`, `failed`) and `STOP` opt-out updates arrive live.
-4. **Mark Templates Approved in Super Admin Settings:**
-   - Log in as `nexus_admin` &rarr; **WhatsApp & Admin** &rarr; mark `balaji_promo_text` and `balaji_promo_image` as **APPROVED** once approved by Meta.
+   - Callback URL: `https://balaji-traders-cr2r.onrender.com/api/webhooks/whatsapp`
+   - Verify Token: `nexus_balaji_verify_token_2026` (or your `WHATSAPP_WEBHOOK_VERIFY_TOKEN`)
+   - Subscribe to `messages` so `sent`, `delivered`, `read`, `failed`, and `STOP` opt-outs update automatically.
 
 ---
 
 ## 🧪 Safe Testing Before Sending to All 150 Live Customers
 
-1. **Keep Provider in `MOCK` Mode First:**
-   - In **WhatsApp & Admin**, ensure **Active Messaging Provider** is `MOCK PROVIDER`.
-   - Select **Monday**, type a promotional message, optionally upload a `.jpg`/`.png` image, verify the **Campaign Preview** and **Recipient Summary (150 customers)**, and click **SEND TO 150 CUSTOMERS**.
-   - On the Live Progress screen, verify 149 valid recipients become `SUBMITTED` and invalid numbers (like 11-digit typos) are caught as `FAILED`.
-   - Click **Simulate Delivery Webhooks (Mock)** to verify `DELIVERED` and `READ` counts update accurately.
+1. **Before Adding Meta Token (Pre-Launch Test Mode):**
+   - Verify **Monday–Saturday** show **150 customers each** on the dashboard cards (click **View 150 Data** on any card, or upload `balajidata.xlsx` if the remote PostgreSQL DB is empty).
+   - Open `MONDAY` in **Compose & Send** to verify customer names auto-fill in the `< Prev` / `Next >` Preview Stepper.
+2. **After Adding Live Meta Credentials Tomorrow:**
+   - In **WhatsApp & Admin**, click **Verify Meta Connection (Free)**.
+   - Use **Safe 1-Phone Live Test** to send **1 single WhatsApp message** to your own number first before pressing **SEND TO 150 CUSTOMERS**.
 2. **Run Automated Backend Tests & Frontend Build:**
    ```powershell
    cd backend

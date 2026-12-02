@@ -1,12 +1,24 @@
 from pathlib import Path
-from fastapi import APIRouter, Depends, Body
+from typing import Dict, Optional
+import httpx
+from fastapi import APIRouter, Body, Depends, HTTPException
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
-from typing import Dict
 
 from app.config import settings
 from app.database import get_db, backup_sqlite_database
-from app.models.models import SystemSetting, User, AuditLog
+from app.integrations.whatsapp_provider import (
+    MetaWhatsAppCloudProvider,
+    is_valid_phone,
+    normalize_phone_number,
+    sanitize_template_param,
+)
+from app.models.models import SystemSetting, MessageTemplate, CampaignMedia, User, AuditLog
 from app.runtime_config import (
+    SECRET_SETTING_KEYS,
+    _PLACEHOLDER_PHONE_IDS,
+    _PLACEHOLDER_TOKENS,
+    _PLACEHOLDER_WABA_IDS,
     check_whatsapp_readiness,
     get_effective_whatsapp_config,
     is_meta_app_secret_configured,
@@ -17,15 +29,34 @@ from app.security.auth import require_super_admin
 router = APIRouter(prefix="/settings", tags=["System Settings"])
 
 
+class SingleTestSendRequest(BaseModel):
+    phone_number: str = Field(..., min_length=8, max_length=30)
+    message_text: str = Field(..., min_length=1, max_length=1024)
+    media_id: Optional[int] = None
+
+
 @router.get("")
 def get_settings(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_super_admin)
 ):
+    cfg = get_effective_whatsapp_config(db)
     settings_records = db.query(SystemSetting).all()
     res = {}
     for s in settings_records:
+        # NEVER return API tokens or app secrets in GET responses
+        if s.key in SECRET_SETTING_KEYS:
+            continue
         res[s.key] = s.value
+    # Surface effective non-secret config cleanly in settings form
+    res.setdefault("whatsapp_provider", cfg["requested_provider"])
+    if cfg["phone_number_id"] not in _PLACEHOLDER_PHONE_IDS:
+        res["whatsapp_phone_number_id"] = cfg["phone_number_id"]
+    if cfg["account_id"] not in _PLACEHOLDER_WABA_IDS:
+        res["whatsapp_business_account_id"] = cfg["account_id"]
+    res.setdefault("promo_text_template_name", cfg["text_template_name"])
+    res.setdefault("promo_image_template_name", cfg["image_template_name"])
+    res.setdefault("promo_template_language", cfg["template_language"])
     return res
 
 
@@ -41,12 +72,19 @@ def get_runtime_diagnostics(
     return {
         "requested_provider": cfg["requested_provider"],
         "effective_provider": cfg["effective_provider"],
-        "meta_token_configured": is_meta_token_configured(),
-        "meta_app_secret_configured": is_meta_app_secret_configured(),
+        "meta_token_configured": is_meta_token_configured(db),
+        "meta_app_secret_configured": is_meta_app_secret_configured(db),
+        "phone_number_id_configured": cfg["phone_number_id"] not in _PLACEHOLDER_PHONE_IDS,
+        "waba_id_configured": cfg["account_id"] not in _PLACEHOLDER_WABA_IDS,
+        "phone_number_id": "" if cfg["phone_number_id"] in _PLACEHOLDER_PHONE_IDS else cfg["phone_number_id"],
+        "account_id": "" if cfg["account_id"] in _PLACEHOLDER_WABA_IDS else cfg["account_id"],
+        "webhook_path": "/api/webhooks/whatsapp",
         "frontend_bundled": frontend_dist,
         "database_backend": "sqlite" if settings.DATABASE_URL.startswith("sqlite") else "postgresql",
         "text_template_approved": readiness_text["text_template_approved"],
         "image_template_approved": readiness_image["image_template_approved"],
+        "blockers_text": readiness_text["blockers"],
+        "blockers_image": readiness_image["blockers"],
     }
 
 
@@ -66,19 +104,188 @@ def update_settings(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_super_admin)
 ):
+    audit_details = {}
     for k, v in updates.items():
+        val_str = str(v or "").strip()
+        if k in SECRET_SETTING_KEYS:
+            # Ignore blank or masked inputs so existing secrets aren't erased
+            if not val_str or set(val_str) <= {"*"}:
+                continue
+            audit_details[k] = "***REDACTED***"
+        else:
+            audit_details[k] = val_str
+
         s = db.query(SystemSetting).filter(SystemSetting.key == k).first()
         if s:
-            s.value = str(v)
+            s.value = val_str
         else:
-            db.add(SystemSetting(key=k, value=str(v), description=f"Setting {k}"))
+            db.add(SystemSetting(key=k, value=val_str, description=f"Setting {k}"))
 
     db.add(AuditLog(
         user_id=current_user.id,
         user_name=current_user.full_name,
         action="UPDATE_SETTINGS",
         entity_type="SystemSetting",
-        details=updates
+        details=audit_details,
     ))
     db.commit()
     return {"message": "Settings updated successfully"}
+
+
+@router.post("/test-meta")
+async def test_meta_connection(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_super_admin),
+):
+    """Free Meta Graph API read-only check verifying Access Token & Phone Number ID."""
+    cfg = get_effective_whatsapp_config(db)
+    if cfg["api_token"].strip() in _PLACEHOLDER_TOKENS:
+        return {"success": False, "message": "Meta Access Token is not configured yet."}
+    if cfg["phone_number_id"].strip() in _PLACEHOLDER_PHONE_IDS:
+        return {"success": False, "message": "WhatsApp Phone Number ID is not configured yet."}
+
+    url = f"https://graph.facebook.com/{cfg['api_version']}/{cfg['phone_number_id']}"
+    params = {"fields": "id,verified_name,display_phone_number,quality_rating"}
+    headers = {"Authorization": f"Bearer {cfg['api_token']}"}
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        try:
+            resp = await client.get(url, params=params, headers=headers)
+            data = resp.json()
+            if resp.status_code == 200 and data.get("id"):
+                return {
+                    "success": True,
+                    "verified_name": data.get("verified_name"),
+                    "display_phone_number": data.get("display_phone_number"),
+                    "quality_rating": data.get("quality_rating"),
+                    "message": (
+                        f"Connected to Meta WhatsApp API: {data.get('verified_name') or 'Verified Business'} "
+                        f"({data.get('display_phone_number') or cfg['phone_number_id']})"
+                    ),
+                }
+            err_msg = data.get("error", {}).get("message", f"HTTP {resp.status_code}")
+            return {"success": False, "message": f"Meta API rejected credentials: {err_msg}"}
+        except Exception as e:
+            return {"success": False, "message": f"Connection error contacting Meta Graph API: {e}"}
+
+
+@router.post("/sync-meta-templates")
+async def sync_meta_templates(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_super_admin),
+):
+    """Fetch Marketing template approval statuses directly from your Meta WABA."""
+    cfg = get_effective_whatsapp_config(db)
+    if cfg["api_token"].strip() in _PLACEHOLDER_TOKENS:
+        raise HTTPException(status_code=400, detail="Meta Access Token is required before syncing templates.")
+    if cfg["account_id"].strip() in _PLACEHOLDER_WABA_IDS:
+        raise HTTPException(status_code=400, detail="WhatsApp Business Account (WABA) ID is required to sync templates.")
+
+    url = f"https://graph.facebook.com/{cfg['api_version']}/{cfg['account_id']}/message_templates"
+    params = {"fields": "id,name,status,category,language", "limit": 100}
+    headers = {"Authorization": f"Bearer {cfg['api_token']}"}
+
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        try:
+            resp = await client.get(url, params=params, headers=headers)
+            data = resp.json()
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"Failed contacting Meta Graph API: {e}")
+
+    if resp.status_code != 200 or "data" not in data:
+        err_msg = data.get("error", {}).get("message", f"HTTP {resp.status_code}")
+        raise HTTPException(status_code=400, detail=f"Meta API error: {err_msg}")
+
+    by_name = {item.get("name"): item for item in data.get("data", []) if item.get("name")}
+    synced = []
+    local_templates = db.query(MessageTemplate).all()
+    for tmpl in local_templates:
+        remote = by_name.get(tmpl.template_name)
+        if remote:
+            tmpl.meta_template_id = str(remote.get("id") or "")
+            tmpl.approval_status = str(remote.get("status") or tmpl.approval_status).upper()
+            if remote.get("language"):
+                tmpl.language = remote["language"]
+            synced.append({"name": tmpl.template_name, "status": tmpl.approval_status})
+    db.commit()
+
+    return {
+        "success": True,
+        "remote_count": len(by_name),
+        "synced_templates": synced,
+        "remote_template_names": sorted(by_name.keys()),
+        "message": f"Synced {len(synced)} matching template(s) from Meta WABA ({len(by_name)} total in Meta).",
+    }
+
+
+@router.post("/test-send")
+async def send_single_test_message(
+    req: SingleTestSendRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_super_admin),
+):
+    """
+    Send 1 SINGLE live WhatsApp Marketing template message to a test number
+    (e.g., your own phone) so you can verify rendering & image attachment
+    before sending to a 150-customer weekday batch.
+    """
+    norm_phone = normalize_phone_number(req.phone_number)
+    if not is_valid_phone(norm_phone):
+        raise HTTPException(status_code=400, detail=f"Invalid Indian mobile number: {req.phone_number}")
+
+    has_image = req.media_id is not None
+    readiness = check_whatsapp_readiness(db, has_image=has_image)
+    if not readiness["can_send"]:
+        raise HTTPException(status_code=400, detail="; ".join(readiness["blockers"]))
+
+    cfg = get_effective_whatsapp_config(db)
+    template_name = cfg["image_template_name"] if has_image else cfg["text_template_name"]
+    provider = MetaWhatsAppCloudProvider(
+        api_token=cfg["api_token"],
+        phone_number_id=cfg["phone_number_id"],
+        version=cfg["api_version"],
+        app_secret=cfg["app_secret"],
+    ) if cfg["effective_provider"] == "meta" else None
+
+    if provider is None:
+        from app.integrations.whatsapp_provider import MockWhatsAppProvider
+        provider = MockWhatsAppProvider()
+
+    components = []
+    if has_image:
+        media_obj = db.query(CampaignMedia).filter(CampaignMedia.id == req.media_id).first()
+        if not media_obj:
+            raise HTTPException(status_code=404, detail="Uploaded test image not found.")
+        up_res = await provider.upload_media(media_obj.data, media_obj.content_type, media_obj.filename)
+        if not up_res["success"]:
+            raise HTTPException(status_code=400, detail=up_res.get("failure_reason") or "Image upload failed.")
+        components.append({
+            "type": "header",
+            "parameters": [{"type": "image", "image": {"id": up_res["media_id"]}}],
+        })
+
+    components.append({
+        "type": "body",
+        "parameters": [
+            {"type": "text", "text": "Balaji Test User"},
+            {"type": "text", "text": sanitize_template_param(req.message_text)},
+        ],
+    })
+
+    send_res = await provider.send_template_message(
+        recipient_phone=norm_phone,
+        template_name=template_name,
+        language_code=cfg["template_language"],
+        components=components,
+    )
+    if not send_res["success"]:
+        raise HTTPException(status_code=400, detail=send_res.get("failure_reason") or "Test message failed.")
+
+    return {
+        "success": True,
+        "provider": cfg["effective_provider"],
+        "phone_number": norm_phone,
+        "template_name": template_name,
+        "message_id": send_res["message_id"],
+        "status": send_res["status"],
+        "message": f"1 test message sent ({cfg['effective_provider'].upper()}) to {norm_phone}.",
+    }

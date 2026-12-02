@@ -1,18 +1,70 @@
-import datetime
-from decimal import Decimal
 from app.config import settings
-from app.database import engine, Base, SessionLocal
+from app.database import engine, Base, SessionLocal, ensure_schema_migrations
 from app.models.models import (
-    User, UserRole, MessageTemplate, BillingRecord, SystemSetting,
-    AuditLog, SystemNotification
+    User, UserRole, MessageTemplate, SystemSetting, Customer, BATCH_DAYS, BATCH_SIZE
 )
 from app.security.auth import get_password_hash
+from app.integrations.whatsapp_provider import normalize_phone_number
+
+
+def reconcile_customer_batches(db):
+    """
+    Preserve all existing customer records without deleting or duplicating them.
+    1. Re-normalize `normalized_phone` from `mobile` using the first-number rule
+       (fixes Excel float '.0' issues or multi-number strings while preserving `mobile`).
+    2. Divide existing customers deterministically into 6 batches of 150 each:
+       MONDAY (1-150), TUESDAY (151-300), WEDNESDAY (301-450),
+       THURSDAY (451-600), FRIDAY (601-750), SATURDAY (751-900).
+       Any overflow records (> 900) remain preserved with batch_day='UNASSIGNED'.
+    """
+    customers = db.query(Customer).order_by(Customer.id.asc()).all()
+    if not customers:
+        return {"total": 0, "assigned": 0}
+
+    # Normalize phones safely while preserving original customer.mobile
+    for cust in customers:
+        new_norm = normalize_phone_number(cust.mobile)
+        if new_norm and cust.normalized_phone != new_norm:
+            cust.normalized_phone = new_norm
+
+    # Count current occupancy per day for customers that ALREADY have a valid batch_day
+    day_counts = {day: 0 for day in BATCH_DAYS}
+    unassigned = []
+    for cust in customers:
+        if cust.batch_day in day_counts:
+            day_counts[cust.batch_day] += 1
+        elif cust.batch_day == "UNASSIGNED":
+            pass
+        else:
+            unassigned.append(cust)
+
+    assigned_now = 0
+    if unassigned:
+        day_idx = 0
+        for cust in unassigned:
+            while day_idx < len(BATCH_DAYS) and day_counts[BATCH_DAYS[day_idx]] >= BATCH_SIZE:
+                day_idx += 1
+            if day_idx < len(BATCH_DAYS):
+                day = BATCH_DAYS[day_idx]
+                day_counts[day] += 1
+                cust.batch_day = day
+                cust.batch_position = day_counts[day]
+                assigned_now += 1
+            else:
+                cust.batch_day = "UNASSIGNED"
+                cust.batch_position = cust.id
+
+    db.commit()
+    return {"total": len(customers), "assigned": assigned_now}
+
 
 def init_database():
     Base.metadata.create_all(bind=engine)
+    ensure_schema_migrations(engine)
+
     db = SessionLocal()
     try:
-        # 1. Seed Super Admin
+        # 1. Preserve/Seed Super Admin (nexus_admin)
         admin_user = db.query(User).filter(User.username == "nexus_admin").first()
         if not admin_user:
             admin_user = User(
@@ -28,7 +80,7 @@ def init_database():
             db.refresh(admin_user)
             print("[INFO] Created Super Admin: nexus_admin")
 
-        # 2. Seed Business Owner
+        # 2. Preserve/Seed Business Owner (balaji_owner)
         owner_user = db.query(User).filter(User.username == "balaji_owner").first()
         if not owner_user:
             owner_user = User(
@@ -44,138 +96,83 @@ def init_database():
             db.refresh(owner_user)
             print("[INFO] Created Business Owner: balaji_owner")
 
-        # 3. Seed Default Templates
-        statement_template = db.query(MessageTemplate).filter(
-            MessageTemplate.template_name == "balaji_weekly_statement"
+        # 3. Seed Marketing Templates for Manual Promotional Campaigns (Text & Image)
+        promo_text = db.query(MessageTemplate).filter(
+            MessageTemplate.template_name == "balaji_promo_text"
         ).first()
-        if not statement_template:
-            statement_template = MessageTemplate(
-                template_name="balaji_weekly_statement",
-                meta_template_id="meta_tmpl_statement_v1",
-                category="UTILITY",
-                language="en_US",
-                header_text="BALAJI TRADERS - Payment Statement",
-                body_text=(
-                    "Dear {{customer_name}},\n\n"
-                    "Greetings from BALAJI TRADERS!\n\n"
-                    "Here is your latest outstanding payment summary:\n\n"
-                    "Total Outstanding: ₹{{outstanding_amount}}\n\n"
-                    "Pending Invoices:\n{{invoice_details}}\n\n"
-                    "Kindly arrange the payment at your convenience.\n\n"
-                    "For any clarification, please contact BALAJI TRADERS.\n\n"
-                    "Thank you for your business."
-                ),
-                footer_text="Balaji Traders, Hyderabad",
-                variables=["customer_name", "outstanding_amount", "invoice_details"],
-                approval_status="APPROVED",
-                is_active=True
-            )
-            db.add(statement_template)
-
-        promo_template = db.query(MessageTemplate).filter(
-            MessageTemplate.template_name == "balaji_promotional_offer"
-        ).first()
-        if not promo_template:
-            promo_template = MessageTemplate(
-                template_name="balaji_promotional_offer",
-                meta_template_id="meta_tmpl_promo_v1",
+        if not promo_text:
+            db.add(MessageTemplate(
+                template_name="balaji_promo_text",
+                meta_template_id=None,
                 category="MARKETING",
-                language="en_US",
-                header_text="Exclusive Trade Offer",
+                language="en",
+                header_type="NONE",
+                header_text=None,
                 body_text=(
-                    "Dear {{customer_name}},\n\n"
-                    "Special seasonal offer from BALAJI TRADERS!\n"
-                    "Avail exclusive wholesale discounts on bulk bookings this week.\n\n"
-                    "Contact our Hyderabad counter or reply to this message.\n"
-                    "Reply STOP to unsubscribe."
+                    "Hello {{1}},\n\n"
+                    "{{2}}\n\n"
+                    "Regards,\nBALAJI TRADERS"
                 ),
-                footer_text="Terms & Conditions apply",
-                variables=["customer_name"],
-                approval_status="APPROVED",
+                footer_text="Reply STOP to unsubscribe",
+                variables=["customer_name", "message_text"],
+                approval_status="PENDING",  # Must be approved in Meta WhatsApp Manager for live Meta mode
                 is_active=True
-            )
-            db.add(promo_template)
+            ))
 
-        festival_template = db.query(MessageTemplate).filter(
-            MessageTemplate.template_name == "balaji_festival_greeting"
+        promo_image = db.query(MessageTemplate).filter(
+            MessageTemplate.template_name == "balaji_promo_image"
         ).first()
-        if not festival_template:
-            festival_template = MessageTemplate(
-                template_name="balaji_festival_greeting",
-                meta_template_id="meta_tmpl_festival_v1",
+        if not promo_image:
+            db.add(MessageTemplate(
+                template_name="balaji_promo_image",
+                meta_template_id=None,
                 category="MARKETING",
-                language="en_US",
-                header_text="Festive Greetings",
+                language="en",
+                header_type="IMAGE",
+                header_text="Promotional Image Header",
                 body_text=(
-                    "Dear {{customer_name}},\n\n"
-                    "BALAJI TRADERS wishes you and your family a very happy and joyous {{festival_name}}!\n"
-                    "May this festive season bring prosperity, success, and good health to your business."
+                    "Hello {{1}},\n\n"
+                    "{{2}}\n\n"
+                    "Regards,\nBALAJI TRADERS"
                 ),
-                footer_text="Warm regards from Mukesh Kanodia & Team",
-                variables=["customer_name", "festival_name"],
-                approval_status="APPROVED",
+                footer_text="Reply STOP to unsubscribe",
+                variables=["customer_name", "message_text"],
+                approval_status="PENDING",  # Must be approved in Meta WhatsApp Manager for live Meta mode
                 is_active=True
-            )
-            db.add(festival_template)
+            ))
 
-        # 4. Seed Current Month Billing Record
-        current_month_str = datetime.datetime.utcnow().strftime("%Y-%m")
-        existing_billing = db.query(BillingRecord).filter(
-            BillingRecord.billing_cycle_month == current_month_str
-        ).first()
-        if not existing_billing:
-            billing = BillingRecord(
-                billing_cycle_month=current_month_str,
-                setup_fee=Decimal("30000.00"),
-                monthly_subscription=Decimal("6000.00"),
-                onsite_visits_count=2,
-                onsite_visit_charges=Decimal("3000.00"),
-                additional_campaigns_count=0,
-                additional_campaign_charges=Decimal("0.00"),
-                extra_usage_charges=Decimal("0.00"),
-                total_amount=Decimal("39000.00"),  # 30000 setup + 6000 sub + 3000 visits
-                paid_amount=Decimal("0.00"),
-                payment_status="UNPAID",
-                notes="Initial setup and deployment month for Balaji Traders."
-            )
-            db.add(billing)
-
-        # 5. Seed System Settings
+        # 4. Seed System Settings (manual campaign defaults only — no automatic schedules)
         defaults = {
-            "whatsapp_provider": "mock",
-            "whatsapp_phone_number_id": "109876543210123",
-            "whatsapp_business_account_id": "987654321098765",
-            "monday_execution_time": "10:00",
-            "monday_catchup_enabled": "true",
-            "monthly_campaign_limit": "2",
-            "staleness_threshold_days": "7",
+            "whatsapp_provider": settings.WHATSAPP_PROVIDER or "mock",
+            "whatsapp_phone_number_id": settings.WHATSAPP_PHONE_NUMBER_ID or "mock_phone_number_id",
+            "whatsapp_business_account_id": settings.WHATSAPP_ACCOUNT_ID or "mock_waba_id",
+            "promo_text_template_name": "balaji_promo_text",
+            "promo_image_template_name": "balaji_promo_image",
+            "promo_template_language": "en",
             "client_name": "Balaji Traders",
             "client_owner": "Mukesh Kanodia",
             "vendor_name": "Nexus Solutions",
-            "vendor_contact": "P. Vishruth"
+            "vendor_contact": "P. Vishruth",
         }
         for k, v in defaults.items():
             if not db.query(SystemSetting).filter(SystemSetting.key == k).first():
-                db.add(SystemSetting(key=k, value=v, description=f"Default setting for {k}"))
-
-        # 6. Seed Welcome Notification
-        if not db.query(SystemNotification).first():
-            db.add(SystemNotification(
-                recipient_role="ALL",
-                title="System Initialized",
-                message="Balaji Traders WhatsApp Business Automation platform successfully deployed with Nexus Solutions.",
-                category="SYSTEM",
-                is_read=False
-            ))
+                db.add(SystemSetting(key=k, value=v, description=f"Configuration for {k}"))
 
         db.commit()
-        print("[INFO] Database initialization & seeding completed.")
+
+        # 5. Reconcile existing customers into 6 weekday batches of 150 without data loss
+        batch_stats = reconcile_customer_batches(db)
+        if batch_stats["total"] > 0:
+            print(f"[INFO] Customers reconciled into weekday batches: {batch_stats}")
+
+        print("[INFO] Database initialization completed (Manual Campaign Mode).")
     except Exception as e:
         db.rollback()
         print(f"[ERROR] Error initializing database: {e}")
         raise e
     finally:
         db.close()
+
 
 if __name__ == "__main__":
     init_database()

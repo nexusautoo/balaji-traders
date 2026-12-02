@@ -1,7 +1,7 @@
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional
 from sqlalchemy.orm import Session
 from app.config import settings
-from app.models.models import SystemSetting
+from app.models.models import SystemSetting, MessageTemplate
 
 _PLACEHOLDER_PHONE_ID = "109876543210123"
 _PLACEHOLDER_WABA_ID = "987654321098765"
@@ -14,48 +14,6 @@ def get_setting_map(db: Optional[Session]) -> Dict[str, str]:
         return {}
     rows = db.query(SystemSetting).all()
     return {row.key: row.value for row in rows if row.key}
-
-
-def parse_hhmm(value: Optional[str], default_hour: int, default_minute: int) -> Tuple[int, int]:
-    if not value or ":" not in value:
-        return default_hour, default_minute
-    try:
-        hour_str, minute_str = value.strip().split(":", 1)
-        hour = int(hour_str)
-        minute = int(minute_str)
-        if 0 <= hour <= 23 and 0 <= minute <= 59:
-            return hour, minute
-    except ValueError:
-        pass
-    return default_hour, default_minute
-
-
-def get_monday_schedule_time(db: Optional[Session] = None) -> Tuple[int, int]:
-    setting_map = get_setting_map(db)
-    return parse_hhmm(
-        setting_map.get("monday_execution_time"),
-        settings.MONDAY_EXECUTION_HOUR,
-        settings.MONDAY_EXECUTION_MINUTE,
-    )
-
-
-def get_staleness_threshold_days(db: Optional[Session] = None) -> int:
-    setting_map = get_setting_map(db)
-    raw = setting_map.get("staleness_threshold_days")
-    if raw is not None:
-        try:
-            days = int(raw)
-            if days >= 0:
-                return days
-        except ValueError:
-            pass
-    return settings.DATA_STALENESS_THRESHOLD_DAYS
-
-
-def is_monday_catchup_enabled(db: Optional[Session] = None) -> bool:
-    setting_map = get_setting_map(db)
-    raw = setting_map.get("monday_catchup_enabled", "true").strip().lower()
-    return raw not in {"false", "0", "no", "off"}
 
 
 def is_meta_token_configured() -> bool:
@@ -92,7 +50,8 @@ def get_effective_whatsapp_config(db: Optional[Session] = None) -> Dict[str, str
         account_id = db_waba_id or env_waba_id
 
     token_ready = is_meta_token_configured()
-    effective_provider = "meta" if (requested_provider == "meta" and token_ready) else "mock"
+    phone_ready = bool(phone_number_id and phone_number_id not in {_PLACEHOLDER_PHONE_ID, "mock_phone_number_id"})
+    effective_provider = "meta" if (requested_provider == "meta" and token_ready and phone_ready) else "mock"
 
     return {
         "requested_provider": requested_provider,
@@ -102,4 +61,75 @@ def get_effective_whatsapp_config(db: Optional[Session] = None) -> Dict[str, str
         "api_version": settings.WHATSAPP_API_VERSION,
         "api_token": settings.WHATSAPP_API_TOKEN,
         "app_secret": settings.WHATSAPP_APP_SECRET,
+        "text_template_name": (setting_map.get("promo_text_template_name") or "balaji_promo_text").strip(),
+        "image_template_name": (setting_map.get("promo_image_template_name") or "balaji_promo_image").strip(),
+        "template_language": (setting_map.get("promo_template_language") or "en").strip(),
+    }
+
+
+def check_whatsapp_readiness(db: Session, has_image: bool = False) -> Dict[str, object]:
+    """
+    Check whether the configured WhatsApp Cloud API & Marketing template setup
+    supports sending promotional text / image campaigns safely.
+    Never blocks Mock Simulation mode, but clearly surfaces missing Meta requirements.
+    """
+    cfg = get_effective_whatsapp_config(db)
+    token_ready = is_meta_token_configured()
+    phone_ready = bool(cfg["phone_number_id"] and cfg["phone_number_id"] not in {_PLACEHOLDER_PHONE_ID, "mock_phone_number_id"})
+
+    text_tmpl = db.query(MessageTemplate).filter(
+        MessageTemplate.template_name == cfg["text_template_name"]
+    ).first()
+    image_tmpl = db.query(MessageTemplate).filter(
+        MessageTemplate.template_name == cfg["image_template_name"]
+    ).first()
+
+    text_approved = bool(text_tmpl and text_tmpl.approval_status == "APPROVED" and text_tmpl.is_active)
+    image_approved = bool(image_tmpl and image_tmpl.approval_status == "APPROVED" and image_tmpl.is_active and image_tmpl.header_type == "IMAGE")
+
+    blockers = []
+    warnings = []
+
+    if cfg["requested_provider"] == "meta":
+        if not token_ready:
+            blockers.append("WHATSAPP_API_TOKEN is missing or still set to a placeholder in backend environment variables.")
+        if not phone_ready:
+            blockers.append("WhatsApp Phone Number ID is not configured with a live Meta Phone Number ID.")
+        if not has_image and not text_approved:
+            blockers.append(
+                f"Marketing text template '{cfg['text_template_name']}' is not marked APPROVED in Meta WhatsApp Manager. "
+                "Promotional broadcasts outside the 24-hour customer window require a Meta-approved Marketing template."
+            )
+        if has_image and not image_approved:
+            blockers.append(
+                f"Marketing image-header template '{cfg['image_template_name']}' is not marked APPROVED with an IMAGE header. "
+                "Create & approve a Marketing template in Meta WhatsApp Manager with an Image Header and Body variables {{1}} (customer name) and {{2}} (message)."
+            )
+    else:
+        warnings.append(
+            "Running in MOCK SIMULATION mode: campaigns can be tested end-to-end safely without sending real WhatsApp messages."
+        )
+        if not text_approved or not image_approved:
+            warnings.append(
+                "Before switching to live Meta Cloud API, ensure Marketing templates "
+                f"'{cfg['text_template_name']}' (text) and '{cfg['image_template_name']}' (image header) "
+                "are created and APPROVED in your Meta WhatsApp Business Manager."
+            )
+
+    can_send_live = (cfg["effective_provider"] == "meta") and (len(blockers) == 0)
+    can_send = True if cfg["effective_provider"] == "mock" else can_send_live
+
+    return {
+        "requested_provider": cfg["requested_provider"],
+        "effective_provider": cfg["effective_provider"],
+        "meta_token_configured": token_ready,
+        "phone_number_id_configured": phone_ready,
+        "text_template_name": cfg["text_template_name"],
+        "text_template_approved": text_approved,
+        "image_template_name": cfg["image_template_name"],
+        "image_template_approved": image_approved,
+        "template_language": cfg["template_language"],
+        "can_send": can_send,
+        "blockers": blockers,
+        "warnings": warnings,
     }

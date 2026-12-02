@@ -2,7 +2,7 @@ import React from 'react';
 import { Building2, Lock } from 'lucide-react';
 
 interface OwnerAccountViewProps {
-  triggerToast: (msg: string, type?: 'success' | 'error') => void;
+  triggerToast?: (msg: string, type?: 'success' | 'error') => void;
 }
 
 export const OwnerAccountView: React.FC<OwnerAccountViewProps> = () => {

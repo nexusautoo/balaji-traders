@@ -4,26 +4,15 @@ import { Login } from './pages/Login';
 import { Sidebar } from './components/Sidebar';
 import { Navbar } from './components/Navbar';
 import { NotificationDrawer } from './components/NotificationDrawer';
-import { SystemNotification } from './types';
+import { BatchDay, SystemNotification } from './types';
 import { api } from './services/api';
 
-// Admin views
-import { AdminOverview } from './pages/admin/AdminOverview';
-import { TallyImportView } from './pages/admin/TallyImportView';
+import { BatchDashboard } from './pages/BatchDashboard';
+import { CampaignComposer } from './pages/CampaignComposer';
+import { CampaignProgressView } from './pages/CampaignProgressView';
+import { CampaignHistoryView } from './pages/CampaignHistoryView';
 import { CustomersView } from './pages/admin/CustomersView';
-import { OutstandingView } from './pages/admin/OutstandingView';
-import { MessagesView } from './pages/admin/MessagesView';
-import { CampaignsView } from './pages/admin/CampaignsView';
-import { FestivalsView } from './pages/admin/FestivalsView';
-import { AutomationView } from './pages/admin/AutomationView';
-import { BillingView } from './pages/admin/BillingView';
-import { AuditLogsView } from './pages/admin/AuditLogsView';
 import { SettingsView } from './pages/admin/SettingsView';
-
-// Owner views
-import { OwnerDashboard } from './pages/owner/OwnerDashboard';
-import { OwnerOutstandingView } from './pages/owner/OwnerOutstandingView';
-import { OwnerCampaignsView } from './pages/owner/OwnerCampaignsView';
 import { OwnerAccountView } from './pages/owner/OwnerAccountView';
 
 interface Toast {
@@ -33,38 +22,26 @@ interface Toast {
 }
 
 const PAGE_TITLES: Record<string, string> = {
-  // Admin
-  overview:    'Nexus Operational Console',
-  tally:       'Tally Accounting Sync',
-  customers:   'Customer Master Directory',
-  outstanding: 'Outstanding Receivables',
-  messages:    'WhatsApp Message Records',
-  campaigns:   'Promotional Campaigns',
-  festivals:   'Festival Greetings',
-  automation:  'Monday Statement Automation',
-  billing:     'Commercial Billing',
-  audit:       'Security Audit Logs',
-  settings:    'Platform Configuration',
-  // Owner
-  dashboard:   'Business Overview',
-  account:     'Account Settings',
+  dashboard: '6-Day Customer Batches',
+  compose:   'Compose & Send Campaign',
+  progress:  'Live Sending Progress & Report',
+  history:   'Campaign History',
+  customers: 'Customer Batch Directory',
+  settings:  'WhatsApp API & Admin Settings',
+  account:   'Account Details',
 };
 
 const MainApp: React.FC = () => {
   const { user, isAuthenticated, isLoading } = useAuth();
-  const [currentTab, setCurrentTab] = useState<string>('overview');
+  const [currentTab, setCurrentTab] = useState<string>('dashboard');
+  const [selectedDay, setSelectedDay] = useState<BatchDay>('MONDAY');
+  const [activeCampaignId, setActiveCampaignId] = useState<number | null>(null);
+
   const [notifications, setNotifications] = useState<SystemNotification[]>([]);
   const [isNotifOpen, setIsNotifOpen] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
 
   const isSuperAdmin = user?.role === 'SUPER_ADMIN';
-
-  // Set initial tab based on role
-  useEffect(() => {
-    if (user) {
-      setCurrentTab(user.role === 'SUPER_ADMIN' ? 'overview' : 'dashboard');
-    }
-  }, [user]);
 
   const fetchNotifications = async () => {
     if (!isAuthenticated) return;
@@ -78,7 +55,7 @@ const MainApp: React.FC = () => {
 
   useEffect(() => {
     fetchNotifications();
-    const interval = setInterval(fetchNotifications, 15000);
+    const interval = setInterval(fetchNotifications, 20000);
     return () => clearInterval(interval);
   }, [isAuthenticated]);
 
@@ -98,7 +75,17 @@ const MainApp: React.FC = () => {
     setToasts((prev) => [...prev, { id, message, type }]);
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4000);
+    }, 4500);
+  };
+
+  const handleSelectDayForCompose = (day: BatchDay) => {
+    setSelectedDay(day);
+    setCurrentTab('compose');
+  };
+
+  const handleOpenCampaignProgress = (campaignId: number) => {
+    setActiveCampaignId(campaignId);
+    setCurrentTab('progress');
   };
 
   if (isLoading) {
@@ -114,34 +101,67 @@ const MainApp: React.FC = () => {
   }
 
   const renderContent = () => {
-    if (isSuperAdmin) {
-      switch (currentTab) {
-        case 'overview':     return <AdminOverview onNavigate={setCurrentTab} triggerToast={triggerToast} />;
-        case 'tally':        return <TallyImportView triggerToast={triggerToast} />;
-        case 'customers':    return <CustomersView triggerToast={triggerToast} />;
-        case 'outstanding':  return <OutstandingView triggerToast={triggerToast} />;
-        case 'messages':     return <MessagesView />;
-        case 'campaigns':    return <CampaignsView triggerToast={triggerToast} />;
-        case 'festivals':    return <FestivalsView triggerToast={triggerToast} />;
-        case 'automation':   return <AutomationView triggerToast={triggerToast} />;
-        case 'billing':      return <BillingView triggerToast={triggerToast} />;
-        case 'audit':        return <AuditLogsView />;
-        case 'settings':     return <SettingsView triggerToast={triggerToast} />;
-        default:             return <AdminOverview onNavigate={setCurrentTab} triggerToast={triggerToast} />;
-      }
-    } else {
-      switch (currentTab) {
-        case 'dashboard':    return <OwnerDashboard onNavigate={setCurrentTab} triggerToast={triggerToast} />;
-        case 'outstanding':  return <OwnerOutstandingView triggerToast={triggerToast} />;
-        case 'campaigns':    return <OwnerCampaignsView triggerToast={triggerToast} />;
-        case 'messages':     return <MessagesView />;
-        case 'account':      return <OwnerAccountView triggerToast={triggerToast} />;
-        default:             return <OwnerDashboard onNavigate={setCurrentTab} triggerToast={triggerToast} />;
-      }
+    if (currentTab === 'progress' && activeCampaignId !== null) {
+      return (
+        <CampaignProgressView
+          campaignId={activeCampaignId}
+          onBack={() => setCurrentTab('dashboard')}
+          triggerToast={triggerToast}
+        />
+      );
+    }
+
+    switch (currentTab) {
+      case 'dashboard':
+        return (
+          <BatchDashboard
+            onSelectDayForCompose={handleSelectDayForCompose}
+            onViewCampaignProgress={handleOpenCampaignProgress}
+            triggerToast={triggerToast}
+          />
+        );
+      case 'compose':
+        return (
+          <CampaignComposer
+            selectedDay={selectedDay}
+            onChangeDay={setSelectedDay}
+            onBackToDashboard={() => setCurrentTab('dashboard')}
+            onCampaignStarted={handleOpenCampaignProgress}
+            triggerToast={triggerToast}
+          />
+        );
+      case 'history':
+        return <CampaignHistoryView onViewCampaignProgress={handleOpenCampaignProgress} />;
+      case 'customers':
+        return isSuperAdmin ? (
+          <CustomersView triggerToast={triggerToast} />
+        ) : (
+          <BatchDashboard
+            onSelectDayForCompose={handleSelectDayForCompose}
+            onViewCampaignProgress={handleOpenCampaignProgress}
+            triggerToast={triggerToast}
+          />
+        );
+      case 'settings':
+        return isSuperAdmin ? (
+          <SettingsView triggerToast={triggerToast} />
+        ) : (
+          <OwnerAccountView />
+        );
+      case 'account':
+        return <OwnerAccountView />;
+      default:
+        return (
+          <BatchDashboard
+            onSelectDayForCompose={handleSelectDayForCompose}
+            onViewCampaignProgress={handleOpenCampaignProgress}
+            triggerToast={triggerToast}
+          />
+        );
     }
   };
 
-  const pageTitle = PAGE_TITLES[currentTab] || 'Dashboard';
+  const pageTitle = PAGE_TITLES[currentTab] || '6-Day Customer Batches';
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex">
@@ -150,7 +170,7 @@ const MainApp: React.FC = () => {
         {toasts.map((t) => (
           <div
             key={t.id}
-            className={`pointer-events-auto flex items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-semibold shadow-lg animate-in slide-in-from-right-5 duration-300 ${
+            className={`pointer-events-auto flex items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-semibold shadow-lg ${
               t.type === 'success'
                 ? 'bg-emerald-600 text-white shadow-emerald-600/20'
                 : 'bg-rose-600 text-white shadow-rose-600/20'
@@ -164,16 +184,18 @@ const MainApp: React.FC = () => {
       {/* Fixed Sidebar */}
       <Sidebar currentTab={currentTab} onSelectTab={setCurrentTab} />
 
-      {/* Main Content (offset by sidebar width) */}
-      <div className="flex-1 flex flex-col pl-64 min-h-screen">
+      {/* Main Content */}
+      <div className="flex-1 flex flex-col md:pl-64 min-h-screen w-full">
         <Navbar
           pageTitle={pageTitle}
           notifications={notifications}
           onRefresh={fetchNotifications}
           onOpenNotifications={() => setIsNotifOpen(true)}
+          currentTab={currentTab}
+          onSelectTab={setCurrentTab}
         />
 
-        <main className="flex-1 overflow-y-auto p-6">
+        <main className="flex-1 overflow-y-auto p-4 sm:p-6">
           <div className="max-w-7xl mx-auto w-full">
             {renderContent()}
           </div>
@@ -182,11 +204,10 @@ const MainApp: React.FC = () => {
         <footer className="border-t border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-slate-900/80 px-6 py-3 text-center text-[11px] text-slate-500 dark:text-slate-400">
           &copy; {new Date().getFullYear()} Powered and Developed by{' '}
           <span className="font-semibold text-slate-700 dark:text-slate-200">Nexus Solutions</span>
-          {' '}&bull; Balaji Traders WhatsApp Business Automation &bull; All rights reserved
+          {' '}&bull; Balaji Traders WhatsApp Campaign System
         </footer>
       </div>
 
-      {/* Notification Drawer */}
       <NotificationDrawer
         isOpen={isNotifOpen}
         onClose={() => setIsNotifOpen(false)}

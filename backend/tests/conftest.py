@@ -4,12 +4,11 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.database import Base, get_db
+from app.database import Base, get_db, ensure_schema_migrations
 from app.main import app
-from app.models.models import User, UserRole, MessageTemplate, SystemSetting, BillingRecord
+from app.models.models import User, UserRole, MessageTemplate, SystemSetting
 from app.security.auth import get_password_hash, create_access_token
 
-# In-memory test database
 SQLALCHEMY_DATABASE_URL = "sqlite:///:memory:"
 
 engine = create_engine(
@@ -19,12 +18,13 @@ engine = create_engine(
 )
 TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
+
 @pytest.fixture(scope="session", autouse=True)
 def setup_test_db():
     Base.metadata.create_all(bind=engine)
+    ensure_schema_migrations(engine)
     db = TestingSessionLocal()
 
-    # Seed Admin
     admin = User(
         username="nexus_admin_test",
         email="admin@test.com",
@@ -35,7 +35,6 @@ def setup_test_db():
     )
     db.add(admin)
 
-    # Seed Owner
     owner = User(
         username="balaji_owner_test",
         email="owner@test.com",
@@ -46,70 +45,65 @@ def setup_test_db():
     )
     db.add(owner)
 
-    # Seed Statement Template
-    tmpl = MessageTemplate(
-        template_name="balaji_weekly_statement",
-        meta_template_id="meta_stmt_test",
-        category="UTILITY",
-        language="en_US",
-        body_text="Dear {{customer_name}}, your outstanding is ₹{{outstanding_amount}}.\n{{invoice_details}}",
-        variables=["customer_name", "outstanding_amount", "invoice_details"],
-        approval_status="APPROVED",
-        is_active=True
-    )
-    db.add(tmpl)
-
-    # Seed Promo Template
-    promo = MessageTemplate(
-        template_name="balaji_promotional_offer",
-        meta_template_id="meta_promo_test",
+    promo_text = MessageTemplate(
+        template_name="balaji_promo_text",
         category="MARKETING",
-        language="en_US",
-        body_text="Dear {{customer_name}}, special discounts from Balaji Traders!",
-        variables=["customer_name"],
+        language="en",
+        header_type="NONE",
+        body_text="Hello {{1}},\n\n{{2}}\n\nRegards,\nBALAJI TRADERS",
+        footer_text="Reply STOP to unsubscribe",
+        variables=["customer_name", "message_text"],
         approval_status="APPROVED",
         is_active=True
     )
-    db.add(promo)
+    db.add(promo_text)
 
-    # Seed Festival Template
-    fest = MessageTemplate(
-        template_name="balaji_festival_greeting",
-        meta_template_id="meta_fest_test",
+    promo_image = MessageTemplate(
+        template_name="balaji_promo_image",
         category="MARKETING",
-        language="en_US",
-        body_text="Dear {{customer_name}}, happy {{festival_name}} from Balaji Traders!",
-        variables=["customer_name", "festival_name"],
+        language="en",
+        header_type="IMAGE",
+        header_text="Promotional Image",
+        body_text="Hello {{1}},\n\n{{2}}\n\nRegards,\nBALAJI TRADERS",
+        footer_text="Reply STOP to unsubscribe",
+        variables=["customer_name", "message_text"],
         approval_status="APPROVED",
         is_active=True
     )
-    db.add(fest)
+    db.add(promo_image)
 
-    # Seed System Setting
     db.add(SystemSetting(key="whatsapp_provider", value="mock", description="Mock test"))
+    db.add(SystemSetting(key="promo_text_template_name", value="balaji_promo_text"))
+    db.add(SystemSetting(key="promo_image_template_name", value="balaji_promo_image"))
+    db.add(SystemSetting(key="promo_template_language", value="en"))
 
     db.commit()
     db.close()
     yield
     Base.metadata.drop_all(bind=engine)
 
+
 def override_get_db():
+    db = TestingSessionLocal()
     try:
-        db = TestingSessionLocal()
         yield db
     finally:
         db.close()
 
+
 app.dependency_overrides[get_db] = override_get_db
+
 
 @pytest.fixture
 def client():
     return TestClient(app)
 
+
 @pytest.fixture
 def admin_headers():
     token = create_access_token(data={"sub": "nexus_admin_test", "role": UserRole.SUPER_ADMIN, "user_id": 1})
     return {"Authorization": f"Bearer {token}"}
+
 
 @pytest.fixture
 def owner_headers():

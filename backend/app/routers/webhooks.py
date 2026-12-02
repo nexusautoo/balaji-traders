@@ -1,15 +1,17 @@
-from fastapi import APIRouter, Request, Response, Query, Depends, HTTPException, status
+from fastapi import APIRouter, Request, Response, Query, Depends, HTTPException
 from sqlalchemy.orm import Session
 import datetime
 import json
 
 from app.config import settings
 from app.database import get_db
-from app.models.models import WhatsAppMessage, Customer
+from app.models.models import WhatsAppMessage, Customer, Campaign
 from app.integrations.whatsapp_provider import get_whatsapp_provider, normalize_phone_number
 from app.runtime_config import get_effective_whatsapp_config, is_meta_app_secret_configured
+from app.services.campaign_service import recompute_campaign_counts
 
 router = APIRouter(prefix="/webhooks", tags=["Webhooks"])
+
 
 @router.get("/whatsapp")
 async def verify_whatsapp_webhook(
@@ -23,6 +25,7 @@ async def verify_whatsapp_webhook(
         return Response(content=hub_challenge, media_type="text/plain")
     raise HTTPException(status_code=403, detail="Verification token mismatch")
 
+
 @router.post("/whatsapp")
 async def process_whatsapp_webhook(
     request: Request,
@@ -30,7 +33,6 @@ async def process_whatsapp_webhook(
 ):
     raw_body = await request.body()
 
-    # Verify Meta webhook signature in live mode
     cfg = get_effective_whatsapp_config(db)
     if cfg["effective_provider"] == "meta" and is_meta_app_secret_configured():
         sig_header = request.headers.get("X-Hub-Signature-256", "")
@@ -42,6 +44,9 @@ async def process_whatsapp_webhook(
         body = json.loads(raw_body.decode("utf-8"))
     except Exception:
         return {"status": "ignored"}
+
+    touched_campaign_ids = set()
+    now = datetime.datetime.utcnow()
 
     entries = body.get("entry", [])
     for entry in entries:
@@ -58,14 +63,26 @@ async def process_whatsapp_webhook(
                     msg = db.query(WhatsAppMessage).filter(WhatsAppMessage.whatsapp_message_id == wamid).first()
                     if msg:
                         if status_str in ["SENT", "DELIVERED", "READ"]:
-                            msg.status = status_str
-                            if status_str in ["DELIVERED", "READ"]:
-                                msg.delivered_at = datetime.datetime.utcnow()
+                            # Preserve forward progression: SUBMITTED -> SENT -> DELIVERED -> READ
+                            rank = {"QUEUED": 0, "SENDING": 1, "SUBMITTED": 2, "SENT": 3, "DELIVERED": 4, "READ": 5}
+                            if rank.get(status_str, 0) >= rank.get(msg.status, 0):
+                                msg.status = status_str
+                            if status_str == "SENT" and not msg.sent_at:
+                                msg.sent_at = now
+                            if status_str == "DELIVERED" and not msg.delivered_at:
+                                msg.delivered_at = now
+                            if status_str == "READ":
+                                if not msg.delivered_at:
+                                    msg.delivered_at = now
+                                if not msg.read_at:
+                                    msg.read_at = now
                         elif status_str == "FAILED":
                             msg.status = "FAILED"
                             errors = st.get("errors", [])
                             err_desc = errors[0].get("title", "Delivery failure") if errors else "Delivery failed"
                             msg.failure_reason = err_desc
+                        if msg.campaign_id:
+                            touched_campaign_ids.add(msg.campaign_id)
 
             # 2. Handle customer opt-out replies ("STOP" / "UNSUBSCRIBE")
             for incoming in value.get("messages", []):
@@ -75,6 +92,11 @@ async def process_whatsapp_webhook(
                     customers = db.query(Customer).filter(Customer.normalized_phone == from_phone).all()
                     for cust in customers:
                         cust.opt_out = True
+
+    if touched_campaign_ids:
+        campaigns = db.query(Campaign).filter(Campaign.id.in_(touched_campaign_ids)).all()
+        for camp in campaigns:
+            recompute_campaign_counts(db, camp)
 
     db.commit()
     return {"status": "success"}

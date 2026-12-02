@@ -1,0 +1,355 @@
+import csv
+import io
+import os
+import re
+import datetime
+from zoneinfo import ZoneInfo
+from typing import Dict, Any, List, Optional
+import pandas as pd
+from sqlalchemy.orm import Session
+
+from app.config import settings
+from app.models.models import (
+    Customer, Campaign, WhatsAppMessage, AuditLog, User,
+    BATCH_DAYS, BATCH_SIZE
+)
+from app.integrations.whatsapp_provider import (
+    extract_first_phone, normalize_phone_number, is_valid_phone
+)
+from app.init_db import reconcile_customer_batches
+
+
+def get_current_week_key(reference: Optional[datetime.datetime] = None) -> str:
+    ist_now = reference or datetime.datetime.now(ZoneInfo(settings.TIMEZONE)).replace(tzinfo=None)
+    iso_year, iso_week, _ = ist_now.isocalendar()
+    return f"{iso_year}-W{iso_week:02d}"
+
+
+def get_customer_validation(cust: Customer) -> Dict[str, Any]:
+    norm_phone = normalize_phone_number(cust.mobile or cust.normalized_phone)
+    phone_valid = is_valid_phone(norm_phone)
+    opted_out = bool(cust.opt_out or not cust.whatsapp_opt_in)
+
+    if opted_out:
+        v_status = "OPTED_OUT"
+    elif not phone_valid:
+        v_status = "INVALID_PHONE"
+    else:
+        v_status = "VALID"
+
+    return {
+        "normalized_phone": norm_phone,
+        "is_phone_valid": phone_valid,
+        "is_eligible": phone_valid and not opted_out,
+        "validation_status": v_status,
+    }
+
+
+class BatchService:
+    @staticmethod
+    def get_batches_overview(db: Session) -> Dict[str, Any]:
+        current_week = get_current_week_key()
+        customers = db.query(Customer).order_by(Customer.batch_position.asc(), Customer.id.asc()).all()
+
+        grouped: Dict[str, List[Customer]] = {day: [] for day in BATCH_DAYS}
+        unassigned_count = 0
+        for c in customers:
+            if c.batch_day in grouped:
+                grouped[c.batch_day].append(c)
+            else:
+                unassigned_count += 1
+
+        # Fetch latest campaign per batch_day
+        all_campaigns = db.query(Campaign).filter(
+            Campaign.batch_day.in_(BATCH_DAYS)
+        ).order_by(Campaign.created_at.desc()).all()
+
+        latest_by_day: Dict[str, Campaign] = {}
+        sent_this_week_days = set()
+        for camp in all_campaigns:
+            if camp.batch_day not in latest_by_day:
+                latest_by_day[camp.batch_day] = camp
+            if camp.week_key == current_week and camp.status not in ("CANCELLED",):
+                sent_this_week_days.add(camp.batch_day)
+
+        cards = []
+        for idx, day in enumerate(BATCH_DAYS):
+            batch_list = grouped[day]
+            valid_count = 0
+            invalid_count = 0
+            opted_out_count = 0
+            for c in batch_list:
+                v = get_customer_validation(c)
+                if v["validation_status"] == "VALID":
+                    valid_count += 1
+                elif v["validation_status"] == "OPTED_OUT":
+                    opted_out_count += 1
+                else:
+                    invalid_count += 1
+
+            start_num = idx * BATCH_SIZE + 1
+            end_num = (idx + 1) * BATCH_SIZE
+            latest = latest_by_day.get(day)
+            latest_summary = None
+            if latest:
+                msgs = db.query(WhatsAppMessage.status).filter(
+                    WhatsAppMessage.campaign_id == latest.id
+                ).all()
+                counts = {
+                    "submitted": 0,
+                    "sent": 0,
+                    "delivered": 0,
+                    "read": 0,
+                    "failed": 0,
+                    "pending": 0,
+                }
+                for (st,) in msgs:
+                    if st in ("SUBMITTED", "SENT", "DELIVERED", "READ"):
+                        counts["submitted"] += 1
+                    if st in ("SENT", "DELIVERED", "READ"):
+                        counts["sent"] += 1
+                    if st in ("DELIVERED", "READ"):
+                        counts["delivered"] += 1
+                    if st == "READ":
+                        counts["read"] += 1
+                    if st == "FAILED":
+                        counts["failed"] += 1
+                    if st in ("QUEUED", "SENDING"):
+                        counts["pending"] += 1
+
+                latest_summary = {
+                    "id": latest.id,
+                    "name": latest.name,
+                    "status": latest.status,
+                    "message_text": latest.message_text or "",
+                    "has_image": bool(latest.media_id),
+                    "total_recipients": latest.target_count,
+                    "submitted_count": counts["submitted"],
+                    "sent_count": counts["sent"],
+                    "delivered_count": counts["delivered"],
+                    "read_count": counts["read"],
+                    "failed_count": counts["failed"],
+                    "pending_count": counts["pending"],
+                    "week_key": latest.week_key,
+                    "created_at": latest.created_at,
+                }
+
+            cards.append({
+                "batch_day": day,
+                "batch_number": idx + 1,
+                "customer_range": f"Customers {start_num} to {end_num}",
+                "total_customers": len(batch_list),
+                "valid_customers": valid_count,
+                "invalid_customers": invalid_count,
+                "opted_out_customers": opted_out_count,
+                "sent_this_week": day in sent_this_week_days,
+                "latest_campaign": latest_summary,
+            })
+
+        return {
+            "current_week_key": current_week,
+            "total_customers_in_db": len(customers),
+            "unassigned_customers": unassigned_count,
+            "batches": cards,
+        }
+
+    @staticmethod
+    def get_batch_recipients(db: Session, batch_day: str) -> Dict[str, Any]:
+        day = batch_day.strip().upper()
+        if day not in BATCH_DAYS:
+            raise ValueError(f"Invalid batch day '{batch_day}'. Must be one of {BATCH_DAYS}.")
+
+        customers = (
+            db.query(Customer)
+            .filter(Customer.batch_day == day)
+            .order_by(Customer.batch_position.asc(), Customer.id.asc())
+            .all()
+        )
+
+        current_week = get_current_week_key()
+        this_week_campaigns = db.query(Campaign).filter(
+            Campaign.batch_day == day,
+            Campaign.week_key == current_week,
+            Campaign.status != "CANCELLED"
+        ).order_by(Campaign.created_at.desc()).all()
+
+        valid_count = 0
+        invalid_count = 0
+        opted_out_count = 0
+        recipients = []
+
+        for pos, cust in enumerate(customers, start=1):
+            v = get_customer_validation(cust)
+            if v["validation_status"] == "VALID":
+                valid_count += 1
+            elif v["validation_status"] == "OPTED_OUT":
+                opted_out_count += 1
+            else:
+                invalid_count += 1
+
+            recipients.append({
+                "id": cust.id,
+                "batch_position": cust.batch_position or pos,
+                "customer_code": cust.customer_code,
+                "customer_name": cust.customer_name,
+                "original_mobile": extract_first_phone(cust.mobile) or str(cust.mobile or ""),
+                "normalized_phone": v["normalized_phone"],
+                "is_phone_valid": v["is_phone_valid"],
+                "whatsapp_opt_in": bool(cust.whatsapp_opt_in),
+                "opt_out": bool(cust.opt_out),
+                "is_eligible": v["is_eligible"],
+                "validation_status": v["validation_status"],
+            })
+
+        return {
+            "batch_day": day,
+            "total_customers": len(customers),
+            "valid_customers": valid_count,
+            "invalid_customers": invalid_count,
+            "opted_out_customers": opted_out_count,
+            "sent_this_week": len(this_week_campaigns) > 0,
+            "this_week_campaign_names": [c.name for c in this_week_campaigns],
+            "recipients": recipients,
+        }
+
+    @staticmethod
+    def import_customers_file(
+        db: Session,
+        file_bytes: bytes,
+        filename: str,
+        imported_by: Optional[User] = None
+    ) -> Dict[str, Any]:
+        """
+        Parse customer Excel (.xlsx/.xls) or CSV cleanly:
+        - Supports both standard column-headered files (Name, Phone) AND raw Tally Sundry Debtors exports.
+        - If a customer has 2+ numbers (multiple columns or comma/slash separated), takes ONLY the FIRST number.
+        - Preserves original names and phones; never creates duplicate customer records.
+        - Automatically assigns into 6 weekday batches of 150 each.
+        """
+        ext = os.path.splitext(filename)[1].lower()
+        buf = io.BytesIO(file_bytes)
+        if ext in (".xlsx", ".xls"):
+            xl = pd.ExcelFile(buf)
+            target_sheet = "Sundry Debtors" if "Sundry Debtors" in xl.sheet_names else xl.sheet_names[0]
+            raw_df = pd.read_excel(xl, sheet_name=target_sheet, header=None)
+            rows_list = raw_df.values.tolist()
+        elif ext == ".csv":
+            text_stream = io.StringIO(file_bytes.decode("utf-8-sig", errors="replace"))
+            rows_list = list(csv.reader(text_stream))
+        else:
+            raise ValueError("Unsupported file format. Upload .xlsx, .xls, or .csv.")
+
+        existing_customers = db.query(Customer).all()
+        existing_codes = {c.customer_code for c in existing_customers}
+        existing_name_phone = {
+            (c.customer_name.strip().lower(), c.normalized_phone) for c in existing_customers
+        }
+        existing_names = {c.customer_name.strip().lower() for c in existing_customers}
+
+        imported = 0
+        skipped_duplicates = 0
+        skipped_empty = 0
+
+        # Detect whether this is a headered CSV/Excel vs raw Sundry Debtors layout
+        name_col_idx = None
+        phone_col_idx = None
+        start_row = 0
+
+        if len(rows_list) > 0:
+            first_row_vals = [str(v).strip().lower() if (v is not None and not pd.isna(v)) else "" for v in rows_list[0]]
+            for i, val in enumerate(first_row_vals):
+                if val in {"customer name", "party name", "name", "ledger name", "customer", "party"} and name_col_idx is None:
+                    name_col_idx = i
+                elif val in {"phone", "mobile", "phone number", "mobile number", "contact", "whatsapp"} and phone_col_idx is None:
+                    phone_col_idx = i
+            if name_col_idx is not None and phone_col_idx is not None:
+                start_row = 1
+
+        for idx in range(start_row, len(rows_list)):
+            row_vals = rows_list[idx]
+            if name_col_idx is not None and phone_col_idx is not None:
+                raw_name = row_vals[name_col_idx] if name_col_idx < len(row_vals) else None
+                raw_phone = row_vals[phone_col_idx] if phone_col_idx < len(row_vals) else None
+            else:
+                # Raw Tally Sundry Debtors layout: find first text cell (name) and first phone cell after it
+                non_null = [
+                    (ci, v) for ci, v in enumerate(row_vals)
+                    if v is not None and not pd.isna(v) and str(v).strip() != ""
+                ]
+                if len(non_null) < 2:
+                    skipped_empty += 1
+                    continue
+                raw_name = non_null[0][1]
+                raw_phone = non_null[1][1]
+
+            if pd.isna(raw_name) or pd.isna(raw_phone):
+                skipped_empty += 1
+                continue
+
+            name_str = str(raw_name).strip()
+            # Skip Tally metadata rows like "OM" or dates
+            if not name_str or name_str.upper() == "OM" or re.match(r"^\d{4}-\d{2}-\d{2}", name_str):
+                skipped_empty += 1
+                continue
+
+            first_phone = extract_first_phone(raw_phone)
+            if not first_phone or not re.search(r"\d+", first_phone):
+                skipped_empty += 1
+                continue
+
+            norm_phone = normalize_phone_number(first_phone)
+
+            # Prevent duplicates
+            if (name_str.lower(), norm_phone) in existing_name_phone or name_str.lower() in existing_names:
+                skipped_duplicates += 1
+                continue
+
+            base_code = re.sub(r"[^A-Za-z0-9]", "_", name_str).strip("_").upper()[:45] or f"CUST_{idx}"
+            code = base_code
+            suffix = 1
+            while code in existing_codes:
+                code = f"{base_code[:40]}_{suffix}"
+                suffix += 1
+
+            cust = Customer(
+                customer_code=code,
+                customer_name=name_str,
+                ledger_name=name_str,
+                mobile=first_phone,
+                normalized_phone=norm_phone,
+                whatsapp_opt_in=True,
+                opt_out=False,
+                status="ACTIVE",
+            )
+            db.add(cust)
+            existing_codes.add(code)
+            existing_names.add(name_str.lower())
+            existing_name_phone.add((name_str.lower(), norm_phone))
+            imported += 1
+
+        db.commit()
+        batch_stats = reconcile_customer_batches(db)
+
+        if imported_by:
+            db.add(AuditLog(
+                user_id=imported_by.id,
+                user_name=imported_by.full_name,
+                action="IMPORT_CUSTOMERS",
+                entity_type="Customer",
+                details={
+                    "filename": filename,
+                    "imported": imported,
+                    "skipped_duplicates": skipped_duplicates,
+                    "total_in_db": batch_stats["total"],
+                },
+            ))
+            db.commit()
+
+        return {
+            "success": True,
+            "filename": filename,
+            "imported_count": imported,
+            "skipped_duplicates": skipped_duplicates,
+            "skipped_empty": skipped_empty,
+            "total_customers_in_db": batch_stats["total"],
+        }

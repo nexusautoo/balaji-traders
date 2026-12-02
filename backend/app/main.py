@@ -7,74 +7,66 @@ from contextlib import asynccontextmanager
 
 from app.config import settings
 from app.init_db import init_database
-from app.scheduler.scheduler import start_scheduler, stop_scheduler
 
 from app.routers import (
-    auth, customers, invoices, tally, messages,
-    campaigns, festivals, templates, automation,
-    analytics, billing, notifications, audit, settings as app_settings, webhooks
+    auth, batches, campaigns, templates,
+    notifications, settings as app_settings, webhooks
 )
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup: initialize database tables and seeds
     if settings.SECRET_KEY.startswith("CHANGE_ME") or "balaji2026nexus" in settings.SECRET_KEY or "REPLACE_WITH" in settings.SECRET_KEY:
         print("[SECURITY WARNING] Default SECRET_KEY detected! Set a strong random SECRET_KEY in .env before deploying live.")
-    print("[STARTUP] Initializing Balaji Traders database and seed configurations...")
+    print("[STARTUP] Initializing Balaji Traders database (Manual Campaign System)...")
     init_database()
-    print("[STARTUP] Starting APScheduler...")
-    start_scheduler()
+    # Notice: NO automatic scheduler or time-based background sending is started.
     yield
-    # Shutdown
-    print("[SHUTDOWN] Stopping APScheduler...")
-    stop_scheduler()
+    print("[SHUTDOWN] Server shutting down.")
+
 
 is_prod = settings.ENVIRONMENT.lower() == "production"
 app = FastAPI(
     title=settings.PROJECT_NAME,
     version=settings.PROJECT_VERSION,
-    description="Enterprise WhatsApp Automation & Outstanding Reconciliation Platform for Balaji Traders, Hyderabad.",
+    description="Manual Weekday-Batch WhatsApp Campaign Platform for Balaji Traders, Hyderabad.",
     docs_url=None if is_prod else "/docs",
     redoc_url=None if is_prod else "/redoc",
     lifespan=lifespan
 )
 
-# CORS Middleware
+# CORS Middleware (preserve Vercel + local frontend support)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.BACKEND_CORS_ORIGINS,
+    allow_origins=settings.BACKEND_CORS_ORIGINS if settings.BACKEND_CORS_ORIGINS else ["*"],
+    allow_origin_regex=r"https://.*\.vercel\.app",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Mount all API routers
+# Mount active API routers (manual batch campaign system only)
 app.include_router(auth.router, prefix=settings.API_V1_STR)
-app.include_router(customers.router, prefix=settings.API_V1_STR)
-app.include_router(invoices.router, prefix=settings.API_V1_STR)
-app.include_router(tally.router, prefix=settings.API_V1_STR)
-app.include_router(messages.router, prefix=settings.API_V1_STR)
+app.include_router(batches.router, prefix=settings.API_V1_STR)
 app.include_router(campaigns.router, prefix=settings.API_V1_STR)
-app.include_router(festivals.router, prefix=settings.API_V1_STR)
 app.include_router(templates.router, prefix=settings.API_V1_STR)
-app.include_router(automation.router, prefix=settings.API_V1_STR)
-app.include_router(analytics.router, prefix=settings.API_V1_STR)
-app.include_router(billing.router, prefix=settings.API_V1_STR)
 app.include_router(notifications.router, prefix=settings.API_V1_STR)
-app.include_router(audit.router, prefix=settings.API_V1_STR)
 app.include_router(app_settings.router, prefix=settings.API_V1_STR)
 app.include_router(webhooks.router, prefix=settings.API_V1_STR)
+
 
 @app.get("/health")
 @app.get(f"{settings.API_V1_STR}/health")
 def health_check():
     return {
         "status": "healthy",
+        "mode": "manual_batch_campaigns",
         "provider": settings.WHATSAPP_PROVIDER,
         "timezone": settings.TIMEZONE
     }
 
-# Single-process static frontend serving (used for zero-cost local production & minimal-cost cloud hosting)
+
+# Single-process static frontend serving (used for local unified startup)
 FRONTEND_DIST_DIR = (Path(__file__).resolve().parents[2] / "frontend" / "dist").resolve()
 FRONTEND_INDEX = FRONTEND_DIST_DIR / "index.html"
 
@@ -96,9 +88,9 @@ else:
     @app.get("/")
     def root():
         return {
-            "platform": "BALAJI TRADERS - WhatsApp Business Automation Platform",
+            "platform": "BALAJI TRADERS - Manual WhatsApp Campaign Platform",
             "developer": "NEXUS SOLUTIONS",
             "status": "ONLINE",
+            "mode": "manual_batch_campaigns",
             "version": settings.PROJECT_VERSION,
-            "docs_url": "/docs"
         }

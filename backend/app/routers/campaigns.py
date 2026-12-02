@@ -1,243 +1,283 @@
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
-from sqlalchemy.orm import Session, joinedload
+import os
+import asyncio
 from typing import List
-from decimal import Decimal
-import datetime
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, Response, UploadFile
+from sqlalchemy.orm import Session, joinedload
 
-from app.config import settings
-from app.database import get_db
-from app.models.models import Campaign, User, UserRole, MessageTemplate, CampaignGrant, AuditLog, SystemNotification, BillingRecord
-from app.schemas.schemas import CampaignCreate, CampaignResponse
-from app.security.auth import get_current_user, require_super_admin
-from app.services.campaign_service import CampaignService
+from app.database import get_db, SessionLocal
+from app.models.models import Campaign, CampaignMedia, WhatsAppMessage, User
+from app.schemas.schemas import (
+    CampaignProgressDetailResponse,
+    CampaignRecipientReportItem,
+    CampaignSummaryResponse,
+    ManualCampaignSendRequest,
+    MediaUploadResponse,
+)
+from app.security.auth import get_current_user
+from app.runtime_config import check_whatsapp_readiness
+from app.services.campaign_service import (
+    CampaignReadinessError,
+    CampaignService,
+    DuplicateWeekConfirmationError,
+    serialize_campaign_summary,
+)
 
-router = APIRouter(prefix="/campaigns", tags=["Promotional Campaigns"])
+router = APIRouter(prefix="/campaigns", tags=["Manual WhatsApp Campaigns"])
+
+ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png"}
+ALLOWED_IMAGE_MIME_TYPES = {"image/jpeg", "image/jpg", "image/png"}
+MAX_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MB Meta WhatsApp image limit
 
 
-class CampaignGrantPayload(BaseModel):
-    extra_campaigns: int = Field(1, ge=1, le=50)
-    amount_charged: float = Field(0.0, ge=0.0)
-    notes: str = ""
+def _is_valid_image_signature(data: bytes, ext: str) -> bool:
+    if ext in {".jpg", ".jpeg"}:
+        return data.startswith(b"\xff\xd8\xff")
+    if ext == ".png":
+        return data.startswith(b"\x89PNG\r\n\x1a\n")
+    return False
 
 
-@router.get("/usage")
-def get_campaign_usage(
+@router.get("/readiness")
+def get_campaign_readiness(
+    has_image: bool = Query(False),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
-    return CampaignService.get_monthly_campaign_usage(db)
+    return check_whatsapp_readiness(db, has_image=has_image)
 
 
-@router.get("", response_model=List[CampaignResponse])
-def get_campaigns(
+@router.post("/media", response_model=MediaUploadResponse)
+async def upload_campaign_image(
+    file: UploadFile = File(...),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
-    campaigns = (
+    filename = (file.filename or "").strip()
+    ext = os.path.splitext(filename)[1].lower()
+    if ext not in ALLOWED_IMAGE_EXTENSIONS:
+        raise HTTPException(status_code=400, detail="Only JPG, JPEG, and PNG images are allowed.")
+
+    content_type = (file.content_type or "").lower()
+    if content_type and content_type not in ALLOWED_IMAGE_MIME_TYPES:
+        raise HTTPException(status_code=400, detail="Invalid image MIME type. Only JPG, JPEG, and PNG are allowed.")
+
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="Uploaded image file is empty.")
+    if len(data) > MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=400, detail="Image size exceeds Meta WhatsApp 5 MB limit.")
+    if not _is_valid_image_signature(data, ext):
+        raise HTTPException(status_code=400, detail="File content does not match a valid JPG/PNG image.")
+
+    normalized_mime = "image/png" if ext == ".png" else "image/jpeg"
+    media = CampaignMedia(
+        filename=filename,
+        content_type=normalized_mime,
+        size_bytes=len(data),
+        data=data,
+        uploaded_by_id=current_user.id,
+    )
+    db.add(media)
+    db.commit()
+    db.refresh(media)
+
+    return MediaUploadResponse(
+        media_id=media.id,
+        filename=media.filename,
+        content_type=media.content_type,
+        size_bytes=media.size_bytes,
+        preview_url=f"/api/campaigns/media/{media.id}",
+    )
+
+
+@router.get("/media/{media_id}")
+def get_campaign_media(
+    media_id: int,
+    db: Session = Depends(get_db),
+):
+    media = db.query(CampaignMedia).filter(CampaignMedia.id == media_id).first()
+    if not media:
+        raise HTTPException(status_code=404, detail="Media not found")
+    return Response(content=media.data, media_type=media.content_type)
+
+
+@router.get("", response_model=List[CampaignSummaryResponse])
+def get_campaign_history(
+    batch_day: str = Query(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    query = db.query(Campaign).options(
+        joinedload(Campaign.template),
+        joinedload(Campaign.creator),
+    )
+    if batch_day:
+        query = query.filter(Campaign.batch_day == batch_day.strip().upper())
+
+    campaigns = query.order_by(Campaign.created_at.desc()).limit(100).all()
+    results = [serialize_campaign_summary(db, c) for c in campaigns]
+    db.commit()
+    return results
+
+
+@router.post("/send", response_model=CampaignSummaryResponse)
+async def send_manual_campaign(
+    req: ManualCampaignSendRequest,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        campaign = CampaignService.create_manual_campaign(
+            db=db,
+            batch_day=req.batch_day,
+            message_text=req.message_text,
+            user=current_user,
+            media_id=req.media_id,
+            campaign_name=req.campaign_name,
+            confirm_duplicate_week=req.confirm_duplicate_week,
+        )
+    except DuplicateWeekConfirmationError as dup_err:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "requires_confirmation": True,
+                "batch_day": dup_err.batch_day,
+                "week_key": dup_err.week_key,
+                "prior_campaign_name": dup_err.prior_campaign_name,
+                "message": str(dup_err),
+            },
+        )
+    except CampaignReadinessError as ready_err:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "readiness_error": True,
+                "blockers": ready_err.blockers,
+                "message": str(ready_err),
+            },
+        )
+    except ValueError as val_err:
+        raise HTTPException(status_code=400, detail=str(val_err))
+
+    # Schedule controlled async background dispatch using the active DB session factory
+    session_factory = lambda: SessionLocal()
+    # If dependency get_db is overridden (e.g., in pytest), reuse the overridden session factory cleanly
+    from app.main import app as fastapi_app
+    if get_db in fastapi_app.dependency_overrides:
+        override_fn = fastapi_app.dependency_overrides[get_db]
+        def _test_session_factory():
+            gen = override_fn()
+            return next(gen)
+        session_factory = _test_session_factory
+
+    background_tasks.add_task(
+        CampaignService.process_campaign_dispatch,
+        campaign.id,
+        session_factory,
+    )
+
+    return serialize_campaign_summary(db, campaign)
+
+
+@router.get("/{campaign_id}/progress", response_model=CampaignProgressDetailResponse)
+def get_campaign_progress(
+    campaign_id: int,
+    status_filter: str = Query(None),
+    search: str = Query(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    campaign = (
         db.query(Campaign)
         .options(joinedload(Campaign.template), joinedload(Campaign.creator))
-        .order_by(Campaign.created_at.desc())
-        .all()
+        .filter(Campaign.id == campaign_id)
+        .first()
     )
-    return [
-        CampaignResponse(
-            id=c.id,
-            name=c.name,
-            description=c.description,
-            template_id=c.template_id,
-            template_name=c.template.template_name if c.template else None,
-            audience_type=c.audience_type,
-            target_count=c.target_count,
-            sent_count=c.sent_count,
-            delivered_count=c.delivered_count,
-            failed_count=c.failed_count,
-            status=c.status,
-            created_by_id=c.created_by_id,
-            creator_name=c.creator.full_name if c.creator else None,
-            approved_by_id=c.approved_by_id,
-            created_at=c.created_at
-        ) for c in campaigns
-    ]
-
-
-@router.post("", response_model=CampaignResponse)
-def create_campaign(
-    req: CampaignCreate,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
-):
-    template = db.query(MessageTemplate).filter(MessageTemplate.id == req.template_id).first()
-    if not template:
-        raise HTTPException(status_code=404, detail="Template not found")
-
-    usage = CampaignService.get_monthly_campaign_usage(db)
-
-    if not usage["can_create_free"] and current_user.role != UserRole.SUPER_ADMIN:
-        raise HTTPException(
-            status_code=403,
-            detail=(
-                f"Monthly campaign limit reached ({usage['used']}/{usage['allowed']} used). "
-                "Please call Nexus Solutions and complete payment to unlock an extra campaign slot."
-            )
-        )
-
-    status = "APPROVED" if (usage["can_create_free"] or current_user.role == UserRole.SUPER_ADMIN) else "PENDING_APPROVAL"
-
-    audience = CampaignService.get_audience(db, req.audience_type, req.custom_customer_ids)
-    target_count = len(audience)
-
-    campaign = Campaign(
-        name=req.name,
-        description=req.description,
-        template_id=req.template_id,
-        audience_type=req.audience_type,
-        target_count=target_count,
-        status=status,
-        created_by_id=current_user.id,
-        approved_by_id=current_user.id if status == "APPROVED" else None
-    )
-    db.add(campaign)
-    db.commit()
-    db.refresh(campaign)
-
-    return CampaignResponse(
-        id=campaign.id,
-        name=campaign.name,
-        description=campaign.description,
-        template_id=campaign.template_id,
-        template_name=template.template_name,
-        audience_type=campaign.audience_type,
-        target_count=campaign.target_count,
-        sent_count=0,
-        delivered_count=0,
-        failed_count=0,
-        status=campaign.status,
-        created_by_id=campaign.created_by_id,
-        creator_name=current_user.full_name,
-        approved_by_id=campaign.approved_by_id,
-        created_at=campaign.created_at
-    )
-
-
-@router.post("/{campaign_id}/approve")
-def approve_campaign(
-    campaign_id: int,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(require_super_admin)
-):
-    campaign = db.query(Campaign).filter(Campaign.id == campaign_id).first()
     if not campaign:
         raise HTTPException(status_code=404, detail="Campaign not found")
-    campaign.status = "APPROVED"
-    campaign.approved_by_id = current_user.id
+
+    summary = serialize_campaign_summary(db, campaign)
     db.commit()
-    return {"message": "Campaign approved successfully"}
+
+    msg_query = (
+        db.query(WhatsAppMessage)
+        .options(joinedload(WhatsAppMessage.customer))
+        .filter(WhatsAppMessage.campaign_id == campaign_id)
+    )
+    if status_filter:
+        msg_query = msg_query.filter(WhatsAppMessage.status == status_filter.strip().upper())
+
+    msgs = msg_query.order_by(WhatsAppMessage.id.asc()).all()
+    if search:
+        q = search.strip().lower()
+        msgs = [
+            m for m in msgs
+            if (m.customer and q in m.customer.customer_name.lower())
+            or q in (m.phone_number or "").lower()
+        ]
+
+    recipients = [
+        CampaignRecipientReportItem(
+            id=m.id,
+            customer_id=m.customer_id,
+            customer_name=m.customer.customer_name if m.customer else "Customer",
+            original_mobile=m.customer.mobile if m.customer else None,
+            phone_number=m.phone_number,
+            status=m.status,
+            whatsapp_message_id=m.whatsapp_message_id,
+            failure_reason=m.failure_reason,
+            retry_count=m.retry_count or 0,
+            sent_at=m.sent_at,
+            delivered_at=m.delivered_at,
+            read_at=m.read_at,
+            updated_at=m.updated_at,
+        )
+        for m in msgs
+    ]
+
+    return CampaignProgressDetailResponse(campaign=summary, recipients=recipients)
 
 
-@router.post("/{campaign_id}/dispatch")
-async def dispatch_campaign(
+@router.post("/{campaign_id}/retry-failed")
+def retry_failed_campaign_messages(
+    campaign_id: int,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        res = CampaignService.queue_failed_retries(db, campaign_id, current_user)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+    if not res["success"]:
+        raise HTTPException(status_code=400, detail=res["message"])
+
+    session_factory = lambda: SessionLocal()
+    from app.main import app as fastapi_app
+    if get_db in fastapi_app.dependency_overrides:
+        override_fn = fastapi_app.dependency_overrides[get_db]
+        def _test_session_factory():
+            gen = override_fn()
+            return next(gen)
+        session_factory = _test_session_factory
+
+    background_tasks.add_task(
+        CampaignService.process_campaign_dispatch,
+        campaign_id,
+        session_factory,
+    )
+    return res
+
+
+@router.post("/{campaign_id}/simulate-webhooks")
+def simulate_campaign_webhooks(
     campaign_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
 ):
-    result = await CampaignService.dispatch_campaign(db, campaign_id, current_user)
-    if not result["success"]:
-        raise HTTPException(status_code=400, detail=result.get("message"))
-    return result
-
-
-# ─── Super Admin: Grant Extra Campaign Slots ───────────────────────────────────
-
-@router.post("/grant", summary="Grant extra campaign slots (Super Admin only)")
-def grant_extra_campaigns(
-    req: CampaignGrantPayload,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(require_super_admin)
-):
-    """
-    Called by Nexus admin after the client pays for additional campaigns
-    beyond the included 2/month. Creates a CampaignGrant record and
-    logs additional charges against this month's billing record.
-    """
-    now = datetime.datetime.utcnow()
-    month_key = now.strftime("%Y-%m")
-
-    grant = CampaignGrant(
-        billing_month=month_key,
-        extra_campaigns=req.extra_campaigns,
-        amount_charged=Decimal(str(req.amount_charged)),
-        notes=req.notes.strip() or f"Granted {req.extra_campaigns} extra campaign(s) for {month_key}",
-        granted_by_id=current_user.id
-    )
-    db.add(grant)
-
-    # Track count and charge on this month's billing record (create cycle record if needed)
-    billing = db.query(BillingRecord).filter(
-        BillingRecord.billing_cycle_month == month_key
-    ).first()
-    if not billing:
-        has_any_prior = db.query(BillingRecord.id).first() is not None
-        setup_fee = Decimal("0.00") if has_any_prior else Decimal(str(settings.SETUP_FEE))
-        monthly_sub = Decimal(str(settings.MONTHLY_FEE))
-        visit_charges = Decimal(str(settings.ONSITE_VISIT_RATE * settings.INCLUDED_MONTHLY_VISITS))
-        billing = BillingRecord(
-            billing_cycle_month=month_key,
-            setup_fee=setup_fee,
-            monthly_subscription=monthly_sub,
-            onsite_visits_count=settings.INCLUDED_MONTHLY_VISITS,
-            onsite_visit_charges=visit_charges,
-            additional_campaigns_count=0,
-            additional_campaign_charges=Decimal("0.00"),
-            extra_usage_charges=Decimal("0.00"),
-            total_amount=setup_fee + monthly_sub + visit_charges,
-            paid_amount=Decimal("0.00"),
-            payment_status="UNPAID",
-            notes=f"Auto-generated billing cycle for {month_key}"
-        )
-        db.add(billing)
-        db.flush()
-
-    billing.additional_campaigns_count = (billing.additional_campaigns_count or 0) + req.extra_campaigns
-    billing.additional_campaign_charges = Decimal(str(billing.additional_campaign_charges or 0)) + Decimal(str(req.amount_charged))
-    billing.total_amount = (
-        Decimal(str(billing.setup_fee or 0))
-        + Decimal(str(billing.monthly_subscription or 0))
-        + Decimal(str(billing.onsite_visit_charges or 0))
-        + billing.additional_campaign_charges
-        + Decimal(str(billing.extra_usage_charges or 0))
-    )
-
-    db.add(AuditLog(
-        user_id=current_user.id,
-        user_name=current_user.full_name,
-        action="GRANT_EXTRA_CAMPAIGNS",
-        entity_type="CampaignGrant",
-        entity_id=month_key,
-        details={
-            "extra_campaigns": req.extra_campaigns,
-            "amount_charged": req.amount_charged,
-            "notes": grant.notes,
-            "month": month_key
-        }
-    ))
-
-    db.add(SystemNotification(
-        recipient_role="ALL",
-        title=f"{req.extra_campaigns} Extra Campaign Slot(s) Unlocked",
-        message=(
-            f"Nexus Admin granted {req.extra_campaigns} additional promotional campaign(s) for {month_key}."
-            + (f" Amount: ₹{req.amount_charged:,.0f}." if req.amount_charged > 0 else "")
-        ),
-        category="BILLING",
-        is_read=False
-    ))
-
-    db.commit()
-
-    usage = CampaignService.get_monthly_campaign_usage(db)
-    return {
-        "success": True,
-        "message": f"Granted {req.extra_campaigns} extra campaign slot(s) for {month_key}.",
-        "usage": usage
-    }
+    try:
+        return CampaignService.simulate_mock_webhooks(db, campaign_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))

@@ -1,210 +1,518 @@
+import asyncio
 import datetime
-from decimal import Decimal
 from typing import Dict, Any, List, Optional
 from sqlalchemy.orm import Session, joinedload
 
-from app.config import settings
 from app.models.models import (
-    Campaign, Customer, WhatsAppMessage, MessageTemplate,
-    AuditLog, SystemNotification, UserRole, User, CampaignGrant
+    Campaign, CampaignMedia, Customer, WhatsAppMessage, MessageTemplate,
+    AuditLog, SystemNotification, User, BATCH_DAYS
 )
 from app.integrations.whatsapp_provider import (
     get_whatsapp_provider, dispatch_provider_batch, is_valid_phone, sanitize_template_param
 )
+from app.runtime_config import check_whatsapp_readiness, get_effective_whatsapp_config
+from app.services.batch_service import get_current_week_key
+
+
+class DuplicateWeekConfirmationError(Exception):
+    def __init__(self, batch_day: str, week_key: str, prior_campaign_name: str):
+        self.batch_day = batch_day
+        self.week_key = week_key
+        self.prior_campaign_name = prior_campaign_name
+        super().__init__(
+            f"{batch_day.title()} batch already received campaign '{prior_campaign_name}' during week {week_key}. "
+            "Confirm to send a new campaign to this batch."
+        )
+
+
+class CampaignReadinessError(Exception):
+    def __init__(self, message: str, blockers: List[str]):
+        self.blockers = blockers
+        super().__init__(message)
+
+
+def recompute_campaign_counts(db: Session, campaign: Campaign) -> Campaign:
+    """
+    Reconcile campaign counters directly from individual WhatsAppMessage records.
+    Never marks a message as delivered unless confirmed by a webhook or delivery state.
+    """
+    rows = db.query(WhatsAppMessage.status).filter(
+        WhatsAppMessage.campaign_id == campaign.id
+    ).all()
+
+    total = len(rows)
+    submitted = 0
+    sent = 0
+    delivered = 0
+    read = 0
+    failed = 0
+    pending = 0
+    skipped = 0
+
+    for (st,) in rows:
+        if st in ("SUBMITTED", "SENT", "DELIVERED", "READ"):
+            submitted += 1
+        if st in ("SENT", "DELIVERED", "READ"):
+            sent += 1
+        if st in ("DELIVERED", "READ"):
+            delivered += 1
+        if st == "READ":
+            read += 1
+        if st == "FAILED":
+            failed += 1
+        if st in ("QUEUED", "SENDING"):
+            pending += 1
+        if st == "SKIPPED":
+            skipped += 1
+
+    campaign.target_count = total if total > 0 else campaign.target_count
+    campaign.submitted_count = submitted
+    campaign.sent_count = sent
+    campaign.delivered_count = delivered
+    campaign.read_count = read
+    campaign.failed_count = failed
+    campaign.pending_count = pending
+
+    if total > 0 and pending == 0 and campaign.status in ("QUEUED", "SENDING"):
+        if submitted == 0 and failed > 0:
+            campaign.status = "FAILED"
+        elif failed > 0 or skipped > 0:
+            campaign.status = "PARTIAL"
+        else:
+            campaign.status = "COMPLETED"
+        if not campaign.completed_at:
+            campaign.completed_at = datetime.datetime.utcnow()
+
+    return campaign
+
+
+def serialize_campaign_summary(db: Session, c: Campaign) -> Dict[str, Any]:
+    recompute_campaign_counts(db, c)
+    total = c.target_count or 0
+    processed = max(0, total - (c.pending_count or 0))
+    progress_pct = round((processed / total) * 100.0, 1) if total > 0 else 100.0
+
+    return {
+        "id": c.id,
+        "name": c.name,
+        "batch_day": c.batch_day or "UNASSIGNED",
+        "message_text": c.message_text or c.description or "",
+        "template_name": c.template_name or (c.template.template_name if c.template else None),
+        "media_id": c.media_id,
+        "image_filename": c.image_filename,
+        "image_preview_url": f"/api/campaigns/media/{c.media_id}" if c.media_id else None,
+        "week_key": c.week_key,
+        "target_count": total,
+        "submitted_count": c.submitted_count or 0,
+        "sent_count": c.sent_count or 0,
+        "delivered_count": c.delivered_count or 0,
+        "read_count": c.read_count or 0,
+        "failed_count": c.failed_count or 0,
+        "pending_count": c.pending_count or 0,
+        "progress_percent": progress_pct,
+        "status": c.status,
+        "error_summary": c.error_summary,
+        "creator_name": c.creator.full_name if c.creator else None,
+        "started_at": c.started_at,
+        "completed_at": c.completed_at,
+        "created_at": c.created_at,
+    }
+
 
 class CampaignService:
     @staticmethod
-    def get_monthly_campaign_usage(db: Session) -> Dict[str, Any]:
-        now = datetime.datetime.utcnow()
-        month_key = now.strftime("%Y-%m")
-        start_of_month = datetime.datetime(now.year, now.month, 1)
-
-        used_count = db.query(Campaign).filter(
-            Campaign.created_at >= start_of_month,
-            Campaign.status.in_(["APPROVED", "QUEUED", "SENDING", "COMPLETED", "PARTIAL"])
-        ).count()
-
-        # Sum any extra grants for this month
-        grants = db.query(CampaignGrant).filter(
-            CampaignGrant.billing_month == month_key
-        ).order_by(CampaignGrant.created_at.desc()).all()
-        extra_granted = sum(g.extra_campaigns for g in grants)
-
-        allowed = settings.INCLUDED_MONTHLY_CAMPAIGNS + extra_granted
-        remaining = max(0, allowed - used_count)
-        return {
-            "month": month_key,
-            "used": used_count,
-            "allowed": allowed,
-            "base_allowed": settings.INCLUDED_MONTHLY_CAMPAIGNS,
-            "extra_granted": extra_granted,
-            "remaining": remaining,
-            "can_create_free": remaining > 0,
-            "grants": [
-                {
-                    "id": g.id,
-                    "extra": g.extra_campaigns,
-                    "amount_charged": float(g.amount_charged or 0),
-                    "notes": g.notes,
-                    "created_at": g.created_at.isoformat()
-                }
-                for g in grants
-            ]
-        }
-
-    @classmethod
-    def get_audience(
-        cls,
+    def create_manual_campaign(
         db: Session,
-        audience_type: str,
-        custom_ids: Optional[List[int]] = None
-    ) -> List[Customer]:
-        query = (
-            db.query(Customer)
-            .options(joinedload(Customer.invoices))
-            .filter(
-                Customer.status == "ACTIVE",
-                Customer.opt_out == False,
-                Customer.whatsapp_opt_in == True
+        batch_day: str,
+        message_text: str,
+        user: User,
+        media_id: Optional[int] = None,
+        campaign_name: Optional[str] = None,
+        confirm_duplicate_week: bool = False,
+    ) -> Campaign:
+        day = batch_day.strip().upper()
+        if day not in BATCH_DAYS:
+            raise ValueError(f"Invalid day '{batch_day}'. Select Monday through Saturday.")
+
+        clean_msg = message_text.strip()
+        if not clean_msg:
+            raise ValueError("Promotional message cannot be empty.")
+
+        media_obj: Optional[CampaignMedia] = None
+        if media_id is not None:
+            media_obj = db.query(CampaignMedia).filter(CampaignMedia.id == media_id).first()
+            if not media_obj:
+                raise ValueError("Uploaded image not found. Please upload JPG, JPEG, or PNG again.")
+
+        # Check API & Marketing Template readiness
+        readiness = check_whatsapp_readiness(db, has_image=(media_obj is not None))
+        if not readiness["can_send"]:
+            raise CampaignReadinessError(
+                "; ".join(readiness["blockers"]),
+                readiness["blockers"],
             )
+
+        # Weekly duplicate guard — requires explicit confirmation if batch already sent this week
+        week_key = get_current_week_key()
+        prior_this_week = (
+            db.query(Campaign)
+            .filter(
+                Campaign.batch_day == day,
+                Campaign.week_key == week_key,
+                Campaign.status != "CANCELLED",
+            )
+            .order_by(Campaign.created_at.desc())
+            .first()
         )
-        if audience_type == "CUSTOM" and custom_ids:
-            return query.filter(Customer.id.in_(custom_ids)).all()
-        
-        all_customers = query.all()
-        if audience_type == "ALL":
-            return all_customers
-        elif audience_type == "OUTSTANDING_ONLY":
-            res = []
-            for c in all_customers:
-                out = sum([inv.outstanding_amount for inv in c.invoices if inv.status in ["PENDING", "PARTIALLY_PAID"]], Decimal("0"))
-                if out > Decimal("0"):
-                    res.append(c)
-            return res
-        elif audience_type == "ZERO_BALANCE_ONLY":
-            res = []
-            for c in all_customers:
-                out = sum([inv.outstanding_amount for inv in c.invoices if inv.status in ["PENDING", "PARTIALLY_PAID"]], Decimal("0"))
-                if out <= Decimal("0"):
-                    res.append(c)
-            return res
-        return all_customers
+        if prior_this_week and not confirm_duplicate_week:
+            raise DuplicateWeekConfirmationError(day, week_key, prior_this_week.name)
 
-    @classmethod
-    async def dispatch_campaign(
-        cls,
-        db: Session,
-        campaign_id: int,
-        executed_by: User
-    ) -> Dict[str, Any]:
-        campaign = db.query(Campaign).filter(Campaign.id == campaign_id).first()
-        if not campaign:
-            return {"success": False, "message": "Campaign not found"}
-
-        if campaign.status not in ["APPROVED", "DRAFT"]:
-            return {"success": False, "message": f"Campaign cannot be sent in status '{campaign.status}'"}
-
-        template = db.query(MessageTemplate).filter(MessageTemplate.id == campaign.template_id).first()
-        if not template:
-            return {"success": False, "message": "Message template not found"}
-
-        recipients = cls.get_audience(db, campaign.audience_type)
+        # Select ONLY the customers assigned to the selected weekday batch
+        recipients = (
+            db.query(Customer)
+            .filter(Customer.batch_day == day)
+            .order_by(Customer.batch_position.asc(), Customer.id.asc())
+            .all()
+        )
         if not recipients:
-            return {"success": False, "message": "No eligible recipients found for this audience."}
+            raise ValueError(f"No customers found in the {day.title()} batch.")
 
-        campaign.status = "SENDING"
-        campaign.target_count = len(recipients)
-        db.commit()
+        cfg = get_effective_whatsapp_config(db)
+        selected_template_name = (
+            cfg["image_template_name"] if media_obj is not None else cfg["text_template_name"]
+        )
+        template = db.query(MessageTemplate).filter(
+            MessageTemplate.template_name == selected_template_name
+        ).first()
 
-        provider = get_whatsapp_provider(db)
-        success_count = 0
-        fail_count = 0
         now = datetime.datetime.utcnow()
+        title = (campaign_name or "").strip() or f"{day.title()} Batch Campaign ({now.strftime('%d %b %Y')})"
 
-        valid_recipients = []
+        campaign = Campaign(
+            name=title,
+            description=clean_msg[:200],
+            batch_day=day,
+            message_text=clean_msg,
+            template_id=template.id if template else None,
+            template_name=selected_template_name,
+            media_id=media_obj.id if media_obj else None,
+            image_filename=media_obj.filename if media_obj else None,
+            image_mime_type=media_obj.content_type if media_obj else None,
+            meta_media_id=media_obj.meta_media_id if media_obj else None,
+            week_key=week_key,
+            audience_type=f"BATCH_{day}",
+            target_count=len(recipients),
+            pending_count=0,
+            status="QUEUED",
+            created_by_id=user.id,
+            approved_by_id=user.id,
+            started_at=now,
+        )
+        db.add(campaign)
+        db.flush()
+
+        # Deduplicate recipients within this campaign by customer_id AND normalized_phone
+        seen_customer_ids = set()
+        seen_valid_phones = set()
+
         for cust in recipients:
-            if not is_valid_phone(cust.normalized_phone):
-                fail_count += 1
+            if cust.id in seen_customer_ids:
+                continue
+            seen_customer_ids.add(cust.id)
+
+            norm_phone = cust.normalized_phone
+            preview_text = f"Hello {cust.customer_name},\n\n{clean_msg}\n\nRegards,\nBALAJI TRADERS"
+
+            if cust.opt_out or not cust.whatsapp_opt_in:
+                msg_status = "SKIPPED"
+                failure_reason = "Customer opted out of WhatsApp promotional messages."
+            elif not is_valid_phone(norm_phone):
+                msg_status = "FAILED"
+                failure_reason = f"Invalid Indian mobile number: {cust.mobile}"
+            elif norm_phone in seen_valid_phones:
+                msg_status = "SKIPPED"
+                failure_reason = f"Duplicate phone number ({norm_phone}) already queued in this campaign."
             else:
-                valid_recipients.append(cust)
+                seen_valid_phones.add(norm_phone)
+                msg_status = "QUEUED"
+                failure_reason = None
 
-        chunk_size = 100
-        for i in range(0, len(valid_recipients), chunk_size):
-            chunk = valid_recipients[i:i + chunk_size]
-            batch_records = []
-            batch_payloads = []
+            db.add(WhatsAppMessage(
+                customer_id=cust.id,
+                phone_number=norm_phone or str(cust.mobile or ""),
+                message_type="PROMOTION",
+                batch_day=day,
+                template_id=template.id if template else None,
+                campaign_id=campaign.id,
+                content_preview=preview_text,
+                status=msg_status,
+                failure_reason=failure_reason,
+                scheduled_at=now,
+            ))
 
-            for cust in chunk:
-                body_text = template.body_text.replace("{{customer_name}}", cust.customer_name)
-                components = [
-                    {
-                        "type": "body",
-                        "parameters": [{"type": "text", "text": sanitize_template_param(cust.customer_name)}]
-                    }
-                ]
-                msg = WhatsAppMessage(
-                    customer_id=cust.id,
-                    phone_number=cust.normalized_phone,
-                    message_type="PROMOTION",
-                    template_id=template.id,
-                    campaign_id=campaign.id,
-                    content_preview=body_text,
-                    status="SENDING",
-                    scheduled_at=now,
-                    sent_at=now
-                )
-                db.add(msg)
-                batch_records.append(msg)
-                batch_payloads.append({
-                    "phone": cust.normalized_phone,
-                    "template_name": template.template_name,
-                    "language_code": template.language,
-                    "components": components
-                })
-
-            db.flush()
-            results = await dispatch_provider_batch(provider, batch_payloads, concurrency=10)
-
-            for msg, send_res in zip(batch_records, results):
-                if send_res["success"]:
-                    msg.status = send_res["status"]
-                    msg.whatsapp_message_id = send_res["message_id"]
-                    msg.delivered_at = now if send_res["status"] == "SENT" else None
-                    success_count += 1
-                else:
-                    msg.status = "FAILED"
-                    msg.failure_reason = send_res.get("failure_reason", "Dispatch failed")
-                    fail_count += 1
-
-            db.commit()
-
-        campaign.sent_count = success_count
-        campaign.failed_count = fail_count
-        campaign.delivered_count = success_count
-        campaign.status = "COMPLETED" if fail_count == 0 else "PARTIAL"
+        db.flush()
+        recompute_campaign_counts(db, campaign)
 
         db.add(AuditLog(
-            user_id=executed_by.id,
-            user_name=executed_by.full_name,
-            action="DISPATCH_CAMPAIGN",
+            user_id=user.id,
+            user_name=user.full_name,
+            action="START_MANUAL_CAMPAIGN",
             entity_type="Campaign",
             entity_id=str(campaign.id),
-            details={"name": campaign.name, "sent": success_count, "failed": fail_count}
+            details={
+                "batch_day": day,
+                "target_count": campaign.target_count,
+                "has_image": bool(media_obj),
+                "week_key": week_key,
+            },
         ))
-
-        db.add(SystemNotification(
-            recipient_role="ALL",
-            title=f"Campaign '{campaign.name}' Completed",
-            message=f"{success_count} messages sent successfully, {fail_count} failed.",
-            category="WHATSAPP",
-            is_read=False
-        ))
-
         db.commit()
+        db.refresh(campaign)
+        return campaign
+
+    @staticmethod
+    async def process_campaign_dispatch(campaign_id: int, session_factory) -> Dict[str, Any]:
+        """
+        Execute sending of all QUEUED messages in a campaign in controlled rate-limited batches.
+        Updates each recipient row individually and preserves exact Meta API responses.
+        """
+        db: Session = session_factory()
+        try:
+            campaign = db.query(Campaign).filter(Campaign.id == campaign_id).first()
+            if not campaign:
+                return {"success": False, "message": "Campaign not found"}
+
+            queued_msgs = (
+                db.query(WhatsAppMessage)
+                .options(joinedload(WhatsAppMessage.customer))
+                .filter(
+                    WhatsAppMessage.campaign_id == campaign.id,
+                    WhatsAppMessage.status == "QUEUED",
+                )
+                .order_by(WhatsAppMessage.id.asc())
+                .all()
+            )
+
+            if not queued_msgs:
+                recompute_campaign_counts(db, campaign)
+                db.commit()
+                return {"success": True, "processed": 0}
+
+            campaign.status = "SENDING"
+            db.commit()
+
+            provider = get_whatsapp_provider(db)
+            cfg = get_effective_whatsapp_config(db)
+            template_name = campaign.template_name or cfg["text_template_name"]
+            template_lang = cfg["template_language"]
+
+            # Upload image media once per campaign if attached
+            if campaign.media_id and not campaign.meta_media_id:
+                media_obj = db.query(CampaignMedia).filter(CampaignMedia.id == campaign.media_id).first()
+                if media_obj:
+                    up_res = await provider.upload_media(
+                        file_bytes=media_obj.data,
+                        content_type=media_obj.content_type,
+                        filename=media_obj.filename,
+                    )
+                    if not up_res["success"]:
+                        err_reason = up_res.get("failure_reason") or "Failed to upload image to Meta Media API"
+                        for m in queued_msgs:
+                            m.status = "FAILED"
+                            m.failure_reason = err_reason
+                            m.api_response_raw = up_res.get("raw_response")
+                        campaign.error_summary = err_reason
+                        campaign.status = "FAILED"
+                        campaign.completed_at = datetime.datetime.utcnow()
+                        recompute_campaign_counts(db, campaign)
+                        db.commit()
+                        return {"success": False, "message": err_reason}
+                    campaign.meta_media_id = up_res["media_id"]
+                    media_obj.meta_media_id = up_res["media_id"]
+                    db.commit()
+
+            # Controlled batches of 20 with concurrency 5 and short pause to respect rate limits
+            chunk_size = 20
+            clean_msg_param = sanitize_template_param(campaign.message_text or "")
+
+            for i in range(0, len(queued_msgs), chunk_size):
+                chunk = queued_msgs[i:i + chunk_size]
+                payloads = []
+                now = datetime.datetime.utcnow()
+
+                for msg in chunk:
+                    msg.status = "SENDING"
+                    msg.sent_at = now
+                    cust_name = msg.customer.customer_name if msg.customer else "Customer"
+                    components = []
+                    if campaign.meta_media_id:
+                        components.append({
+                            "type": "header",
+                            "parameters": [
+                                {"type": "image", "image": {"id": campaign.meta_media_id}}
+                            ]
+                        })
+                    components.append({
+                        "type": "body",
+                        "parameters": [
+                            {"type": "text", "text": sanitize_template_param(cust_name)},
+                            {"type": "text", "text": clean_msg_param},
+                        ]
+                    })
+                    payloads.append({
+                        "phone": msg.phone_number,
+                        "template_name": template_name,
+                        "language_code": template_lang,
+                        "components": components,
+                    })
+
+                db.commit()
+
+                results = await dispatch_provider_batch(provider, payloads, concurrency=5)
+
+                for msg, res in zip(chunk, results):
+                    msg.api_response_raw = res.get("raw_response")
+                    if res["success"]:
+                        msg.status = res["status"]  # SUBMITTED (awaiting delivery webhook)
+                        msg.whatsapp_message_id = res["message_id"]
+                        msg.meta_media_id = campaign.meta_media_id
+                        msg.failure_reason = None
+                    else:
+                        msg.status = "FAILED"
+                        msg.failure_reason = res.get("failure_reason", "WhatsApp API dispatch error")
+
+                recompute_campaign_counts(db, campaign)
+                db.commit()
+
+                # Rate-limit pacing between chunks when in live Meta mode
+                if i + chunk_size < len(queued_msgs) and cfg["effective_provider"] == "meta":
+                    await asyncio.sleep(0.35)
+
+            campaign.completed_at = datetime.datetime.utcnow()
+            recompute_campaign_counts(db, campaign)
+            db.add(SystemNotification(
+                recipient_role="ALL",
+                title=f"{(campaign.batch_day or '').title()} Campaign Dispatch Finished",
+                message=(
+                    f"Campaign '{campaign.name}': {campaign.submitted_count} submitted to WhatsApp, "
+                    f"{campaign.failed_count} failed out of {campaign.target_count} batch recipients."
+                ),
+                category="WHATSAPP",
+                is_read=False,
+            ))
+            db.commit()
+            return {"success": True, "campaign_id": campaign.id}
+        except Exception as e:
+            db.rollback()
+            camp = db.query(Campaign).filter(Campaign.id == campaign_id).first()
+            if camp:
+                camp.status = "FAILED"
+                camp.error_summary = str(e)
+                db.commit()
+            return {"success": False, "message": str(e)}
+        finally:
+            db.close()
+
+    @staticmethod
+    def queue_failed_retries(db: Session, campaign_id: int, user: User) -> Dict[str, Any]:
+        """
+        Re-queue ONLY eligible FAILED recipients in the campaign.
+        Never touches SUBMITTED, SENT, DELIVERED, READ, or SKIPPED recipients.
+        """
+        campaign = db.query(Campaign).filter(Campaign.id == campaign_id).first()
+        if not campaign:
+            raise ValueError("Campaign not found")
+
+        failed_msgs = (
+            db.query(WhatsAppMessage)
+            .options(joinedload(WhatsAppMessage.customer))
+            .filter(
+                WhatsAppMessage.campaign_id == campaign_id,
+                WhatsAppMessage.status == "FAILED",
+            )
+            .all()
+        )
+
+        eligible_requeued = 0
+        ineligible_skipped = 0
+
+        for msg in failed_msgs:
+            cust = msg.customer
+            if not cust or cust.opt_out or not cust.whatsapp_opt_in or not is_valid_phone(msg.phone_number):
+                ineligible_skipped += 1
+                continue
+            msg.status = "QUEUED"
+            msg.retry_count = (msg.retry_count or 0) + 1
+            msg.failure_reason = None
+            eligible_requeued += 1
+
+        if eligible_requeued == 0:
+            return {
+                "success": False,
+                "requeued_count": 0,
+                "ineligible_skipped": ineligible_skipped,
+                "message": "No eligible failed messages to retry (invalid phone numbers or opted-out contacts cannot be retried).",
+            }
+
+        campaign.status = "SENDING"
+        campaign.completed_at = None
+        recompute_campaign_counts(db, campaign)
+
+        db.add(AuditLog(
+            user_id=user.id,
+            user_name=user.full_name,
+            action="RETRY_FAILED_CAMPAIGN",
+            entity_type="Campaign",
+            entity_id=str(campaign.id),
+            details={"requeued": eligible_requeued, "ineligible_skipped": ineligible_skipped},
+        ))
+        db.commit()
+
         return {
             "success": True,
-            "campaign_id": campaign.id,
-            "target_count": len(recipients),
-            "sent_count": success_count,
-            "failed_count": fail_count
+            "requeued_count": eligible_requeued,
+            "ineligible_skipped": ineligible_skipped,
+            "message": f"Retrying {eligible_requeued} eligible failed message(s).",
+        }
+
+    @staticmethod
+    def simulate_mock_webhooks(db: Session, campaign_id: int) -> Dict[str, Any]:
+        """
+        Simulates Meta webhook delivery & read receipts ONLY in MOCK mode so users
+        can test the full SUBMITTED -> SENT -> DELIVERED -> READ webhook flow safely.
+        """
+        cfg = get_effective_whatsapp_config(db)
+        if cfg["effective_provider"] != "mock":
+            raise ValueError("Webhook simulation is only available in Mock Simulation mode.")
+
+        campaign = db.query(Campaign).filter(Campaign.id == campaign_id).first()
+        if not campaign:
+            raise ValueError("Campaign not found")
+
+        msgs = db.query(WhatsAppMessage).filter(
+            WhatsAppMessage.campaign_id == campaign_id,
+            WhatsAppMessage.status.in_(["SUBMITTED", "SENT", "DELIVERED"]),
+        ).order_by(WhatsAppMessage.id.asc()).all()
+
+        now = datetime.datetime.utcnow()
+        updated_delivered = 0
+        updated_read = 0
+
+        for idx, msg in enumerate(msgs):
+            if msg.status in ("SUBMITTED", "SENT"):
+                msg.status = "DELIVERED"
+                msg.delivered_at = now
+                updated_delivered += 1
+            elif msg.status == "DELIVERED" and idx % 2 == 0:
+                msg.status = "READ"
+                msg.read_at = now
+                updated_read += 1
+
+        recompute_campaign_counts(db, campaign)
+        db.commit()
+
+        return {
+            "success": True,
+            "updated_delivered": updated_delivered,
+            "updated_read": updated_read,
         }

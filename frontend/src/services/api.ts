@@ -1,6 +1,22 @@
-const API_BASE = 'https://balaji-traders-cr2r.onrender.com/api';
+const isLocalHost =
+  typeof window !== 'undefined' &&
+  (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
 
-class ApiError extends Error {
+const API_BASE = isLocalHost
+  ? '/api'
+  : (import.meta as any).env?.VITE_API_URL || 'https://balaji-traders-cr2r.onrender.com/api';
+
+export function resolveApiUrl(path: string | null | undefined): string {
+  if (!path) return '';
+  if (path.startsWith('http://') || path.startsWith('https://')) return path;
+  if (path.startsWith('/api')) {
+    const baseWithoutApi = API_BASE.replace(/\/api$/, '');
+    return `${baseWithoutApi}${path}`;
+  }
+  return path;
+}
+
+export class ApiError extends Error {
   status: number;
   data: any;
 
@@ -12,10 +28,7 @@ class ApiError extends Error {
   }
 }
 
-async function request<T>(
-  endpoint: string,
-  options: RequestInit = {}
-): Promise<T> {
+async function request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
   const token = localStorage.getItem('bt_auth_token');
 
   const headers: Record<string, string> = {
@@ -35,17 +48,14 @@ async function request<T>(
     headers,
   });
 
-  if (response.status === 401) {
-    if (!endpoint.includes('/auth/login')) {
-      localStorage.removeItem('bt_auth_token');
-      localStorage.removeItem('bt_auth_user');
-      window.location.href = '/';
-    }
+  if (response.status === 401 && !endpoint.includes('/auth/login')) {
+    localStorage.removeItem('bt_auth_token');
+    localStorage.removeItem('bt_auth_user');
+    window.location.href = '/';
   }
 
   const contentType = response.headers.get('content-type');
   let data: any = null;
-
   if (contentType?.includes('application/json')) {
     data = await response.json();
   } else {
@@ -53,11 +63,11 @@ async function request<T>(
   }
 
   if (!response.ok) {
+    const detail = data?.detail;
     const errorMsg =
-      data?.detail ||
+      (typeof detail === 'string' ? detail : detail?.message) ||
       data?.message ||
       `Request failed with status ${response.status}`;
-
     throw new ApiError(errorMsg, response.status, data);
   }
 
@@ -74,7 +84,7 @@ export const api = {
 
   getMe: () => request<any>('/auth/me'),
 
-  changePassword: (data: any) =>
+  changePassword: (data: { current_password: string; new_password: string }) =>
     request<any>('/auth/change-password', {
       method: 'POST',
       body: JSON.stringify(data),
@@ -86,196 +96,63 @@ export const api = {
       body: JSON.stringify({ new_password: newPassword }),
     }),
 
-  // Customers
-  getCustomers: (params?: {
-    search?: string;
-    status?: string;
-    has_outstanding?: boolean;
-    skip?: number;
-    limit?: number;
-  }) => {
-    const query = new URLSearchParams();
+  // Weekday Customer Batches (6 x 150)
+  getBatchesOverview: () => request<any>('/batches'),
 
-    if (params?.search) query.append('search', params.search);
-    if (params?.status) query.append('status', params.status);
+  getBatchRecipients: (batchDay: string) => request<any>(`/batches/${batchDay}/recipients`),
 
-    if (params?.has_outstanding !== undefined) {
-      query.append('has_outstanding', String(params.has_outstanding));
-    }
-
-    if (params?.skip) query.append('skip', String(params.skip));
-    if (params?.limit) query.append('limit', String(params.limit));
-
-    return request<any[]>(`/customers?${query.toString()}`);
-  },
-
-  getCustomer: (id: number) => request<any>(`/customers/${id}`),
-
-  createCustomer: (data: any) =>
-    request<any>('/customers', {
-      method: 'POST',
-      body: JSON.stringify(data),
-    }),
-
-  updateCustomer: (id: number, data: any) =>
-    request<any>(`/customers/${id}`, {
-      method: 'PUT',
-      body: JSON.stringify(data),
-    }),
-
-  // Invoices
-  getInvoices: (params?: {
-    search?: string;
-    status?: string;
-    customer_id?: number;
-    skip?: number;
-    limit?: number;
-  }) => {
-    const query = new URLSearchParams();
-
-    if (params?.search) query.append('search', params.search);
-    if (params?.status) query.append('status', params.status);
-
-    if (params?.customer_id) {
-      query.append('customer_id', String(params.customer_id));
-    }
-
-    if (params?.skip) query.append('skip', String(params.skip));
-    if (params?.limit) query.append('limit', String(params.limit));
-
-    return request<any[]>(`/invoices?${query.toString()}`);
-  },
-
-  createInvoice: (data: any) =>
-    request<any>('/invoices', {
-      method: 'POST',
-      body: JSON.stringify(data),
-    }),
-
-  // Tally
-  previewTallyFile: (formData: FormData) =>
-    request<any>('/tally/preview', {
+  importBatchCustomers: (formData: FormData) =>
+    request<any>('/batches/import', {
       method: 'POST',
       body: formData,
     }),
 
-  confirmTallyImport: (data: any) =>
-    request<any>('/tally/confirm', {
+  // Manual Campaigns & Media
+  getCampaignReadiness: (hasImage: boolean = false) =>
+    request<any>(`/campaigns/readiness?has_image=${hasImage}`),
+
+  uploadCampaignImage: (formData: FormData) =>
+    request<any>('/campaigns/media', {
       method: 'POST',
-      body: JSON.stringify(data),
+      body: formData,
     }),
 
-  getTallyHistory: () => request<any[]>('/tally/history'),
+  sendManualCampaign: (payload: {
+    batch_day: string;
+    campaign_name?: string;
+    message_text: string;
+    media_id?: number | null;
+    confirm_duplicate_week?: boolean;
+  }) =>
+    request<any>('/campaigns/send', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
-  // Messages
-  getMessages: (params?: {
-    customer_id?: number;
-    status?: string;
-    message_type?: string;
-    search?: string;
-  }) => {
-    const query = new URLSearchParams();
-
-    if (params?.customer_id) {
-      query.append('customer_id', String(params.customer_id));
-    }
-
-    if (params?.status) query.append('status', params.status);
-    if (params?.message_type) query.append('message_type', params.message_type);
-    if (params?.search) query.append('search', params.search);
-
-    return request<any[]>(`/messages?${query.toString()}`);
+  getCampaignHistory: (batchDay?: string) => {
+    const qs = batchDay ? `?batch_day=${encodeURIComponent(batchDay)}` : '';
+    return request<any[]>(`/campaigns${qs}`);
   },
 
-  sendSingleStatement: (customerId: number) =>
-    request<any>('/messages/send-statement', {
-      method: 'POST',
-      body: JSON.stringify({ customer_id: customerId }),
-    }),
+  getCampaignProgress: (campaignId: number, statusFilter?: string, search?: string) => {
+    const params = new URLSearchParams();
+    if (statusFilter) params.append('status_filter', statusFilter);
+    if (search) params.append('search', search);
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    return request<any>(`/campaigns/${campaignId}/progress${qs}`);
+  },
 
-  // Campaigns
-  getCampaigns: () => request<any[]>('/campaigns'),
+  retryFailedCampaign: (campaignId: number) =>
+    request<any>(`/campaigns/${campaignId}/retry-failed`, { method: 'POST' }),
 
-  getCampaignUsage: () => request<any>('/campaigns/usage'),
-
-  createCampaign: (data: any) =>
-    request<any>('/campaigns', {
-      method: 'POST',
-      body: JSON.stringify(data),
-    }),
-
-  approveCampaign: (id: number) =>
-    request<any>(`/campaigns/${id}/approve`, {
-      method: 'POST',
-    }),
-
-  dispatchCampaign: (id: number) =>
-    request<any>(`/campaigns/${id}/dispatch`, {
-      method: 'POST',
-    }),
-
-  grantExtraCampaigns: (data: {
-    extra_campaigns: number;
-    amount_charged: number;
-    notes: string;
-  }) =>
-    request<any>('/campaigns/grant', {
-      method: 'POST',
-      body: JSON.stringify(data),
-    }),
-
-  // Festivals
-  getFestivals: () => request<any[]>('/festivals'),
-
-  createFestival: (data: any) =>
-    request<any>('/festivals', {
-      method: 'POST',
-      body: JSON.stringify(data),
-    }),
-
-  dispatchFestival: (id: number) =>
-    request<any>(`/festivals/${id}/dispatch`, {
-      method: 'POST',
-    }),
+  simulateMockWebhooks: (campaignId: number) =>
+    request<any>(`/campaigns/${campaignId}/simulate-webhooks`, { method: 'POST' }),
 
   // Templates
   getTemplates: () => request<any[]>('/templates'),
 
-  createTemplate: (data: any) =>
-    request<any>('/templates', {
-      method: 'POST',
-      body: JSON.stringify(data),
-    }),
-
   updateTemplate: (id: number, data: any) =>
     request<any>(`/templates/${id}`, {
-      method: 'PUT',
-      body: JSON.stringify(data),
-    }),
-
-  // Automation
-  getAutomationStatus: () => request<any>('/automation/status'),
-
-  triggerMonday: (dryRun: boolean = false, force: boolean = false) =>
-    request<any>(
-      `/automation/trigger-monday?dry_run=${dryRun}&force=${force}`,
-      { method: 'POST' }
-    ),
-
-  getAutomationJobs: () => request<any[]>('/automation/jobs'),
-
-  // Analytics
-  getAdminAnalytics: () => request<any>('/analytics/admin'),
-
-  getOwnerAnalytics: () => request<any>('/analytics/owner'),
-
-  // Billing
-  getBillingRecords: () => request<any[]>('/billing'),
-
-  getBillingConfig: () => request<any>('/billing/config'),
-
-  updateBillingRecord: (id: number, data: any) =>
-    request<any>(`/billing/${id}`, {
       method: 'PUT',
       body: JSON.stringify(data),
     }),
@@ -284,24 +161,17 @@ export const api = {
   getNotifications: () => request<any[]>('/notifications'),
 
   markNotificationRead: (id: number) =>
-    request<any>(`/notifications/${id}/read`, {
-      method: 'PUT',
-    }),
+    request<any>(`/notifications/${id}/read`, { method: 'PUT' }),
 
-  // Audit
-  getAuditLogs: () => request<any[]>('/audit'),
-
-  // Settings
+  // Settings (Super Admin)
   getSettings: () => request<any>('/settings'),
 
   getSettingsDiagnostics: () => request<any>('/settings/diagnostics'),
 
   createDatabaseBackup: () =>
-    request<any>('/settings/backup', {
-      method: 'POST',
-    }),
+    request<any>('/settings/backup', { method: 'POST' }),
 
-  updateSettings: (data: any) =>
+  updateSettings: (data: Record<string, string>) =>
     request<any>('/settings', {
       method: 'PUT',
       body: JSON.stringify(data),

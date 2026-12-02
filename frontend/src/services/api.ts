@@ -1,4 +1,4 @@
-const API_BASE = (import.meta as any).env?.VITE_API_URL || '/api';
+const API_BASE = 'https://balaji-traders-cr2r.onrender.com/api';
 
 class ApiError extends Error {
   status: number;

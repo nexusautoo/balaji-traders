@@ -36,7 +36,6 @@ export const Navbar: React.FC<NavbarProps> = ({
       ]
     : [
         { id: 'dashboard', label: 'Batches' },
-        { id: 'compose', label: 'Compose' },
         { id: 'history', label: 'History' },
         { id: 'account', label: 'Account' },
       ];

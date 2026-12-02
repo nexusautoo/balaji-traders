@@ -16,21 +16,29 @@ def test_no_automatic_scheduler_or_old_endpoints(client, admin_headers):
     assert h.json()["mode"] == "manual_batch_campaigns"
 
 
-def test_image_upload_validation_and_serving(client, owner_headers):
+def test_image_upload_validation_and_serving(client, admin_headers, owner_headers):
+    # Business Owner cannot upload campaign media (Super Admin only)
+    png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01"
+    owner_denied = client.post(
+        "/api/campaigns/media",
+        files={"file": ("promo.png", png_bytes, "image/png")},
+        headers=owner_headers,
+    )
+    assert owner_denied.status_code == 403
+
     # Reject non-image files
     bad_res = client.post(
         "/api/campaigns/media",
         files={"file": ("script.txt", b"not an image", "text/plain")},
-        headers=owner_headers,
+        headers=admin_headers,
     )
     assert bad_res.status_code == 400
 
     # Accept valid PNG signature
-    png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01"
     ok_res = client.post(
         "/api/campaigns/media",
         files={"file": ("promo.png", png_bytes, "image/png")},
-        headers=owner_headers,
+        headers=admin_headers,
     )
     assert ok_res.status_code == 200
     mdata = ok_res.json()
@@ -44,17 +52,28 @@ def test_image_upload_validation_and_serving(client, owner_headers):
 
 
 def test_manual_send_isolation_progress_webhooks_and_retry(client, owner_headers, admin_headers):
-    # Upload an optional JPG image
+    # Business Owner MUST NOT be able to send campaigns (403 Forbidden)
+    owner_send_denied = client.post(
+        "/api/campaigns/send",
+        json={
+            "batch_day": "MONDAY",
+            "message_text": "Unauthorized owner blast",
+        },
+        headers=owner_headers,
+    )
+    assert owner_send_denied.status_code == 403
+
+    # Upload an optional JPG image (Super Admin only)
     jpg_bytes = b"\xff\xd8\xff\xe0\x00\x10JFIF"
     media_res = client.post(
         "/api/campaigns/media",
         files={"file": ("diwali_offer.jpg", jpg_bytes, "image/jpeg")},
-        headers=owner_headers,
+        headers=admin_headers,
     )
     assert media_res.status_code == 200
     media_id = media_res.json()["media_id"]
 
-    # Send manual campaign ONLY to MONDAY batch (150 customers, 1 invalid phone at Party 010)
+    # Super Admin sends manual campaign ONLY to MONDAY batch (150 customers, 1 invalid phone at Party 010)
     send_res = client.post(
         "/api/campaigns/send",
         json={
@@ -64,7 +83,7 @@ def test_manual_send_isolation_progress_webhooks_and_retry(client, owner_headers
             "media_id": media_id,
             "confirm_duplicate_week": False,
         },
-        headers=owner_headers,
+        headers=admin_headers,
     )
     assert send_res.status_code == 200
     camp = send_res.json()
@@ -157,7 +176,12 @@ def test_manual_send_isolation_progress_webhooks_and_retry(client, owner_headers
         except StopIteration:
             pass
 
-    retry_res = client.post(f"/api/campaigns/{camp_id}/retry-failed", headers=owner_headers)
+    # Business Owner cannot trigger retry or mock webhooks (403 Forbidden)
+    assert client.post(f"/api/campaigns/{camp_id}/retry-failed", headers=owner_headers).status_code == 403
+    assert client.post(f"/api/campaigns/{camp_id}/simulate-webhooks", headers=owner_headers).status_code == 403
+
+    # Super Admin retries eligible failed recipient
+    retry_res = client.post(f"/api/campaigns/{camp_id}/retry-failed", headers=admin_headers)
     assert retry_res.status_code == 200
     assert retry_res.json()["requeued_count"] == 1
     assert retry_res.json()["ineligible_skipped"] == 1  # the invalid 11-digit phone was NOT retried
@@ -178,12 +202,12 @@ def test_manual_send_isolation_progress_webhooks_and_retry(client, owner_headers
             "message_text": "Second offer same week",
             "confirm_duplicate_week": False,
         },
-        headers=owner_headers,
+        headers=admin_headers,
     )
     assert dup_week_res.status_code == 409
     assert dup_week_res.json()["detail"]["requires_confirmation"] is True
 
-    # With confirm_duplicate_week=True, it proceeds cleanly
+    # With confirm_duplicate_week=True, Super Admin proceeds cleanly
     confirmed_res = client.post(
         "/api/campaigns/send",
         json={
@@ -191,14 +215,17 @@ def test_manual_send_isolation_progress_webhooks_and_retry(client, owner_headers
             "message_text": "Second offer confirmed",
             "confirm_duplicate_week": True,
         },
-        headers=owner_headers,
+        headers=admin_headers,
     )
     assert confirmed_res.status_code == 200
 
-    # Campaign history retains both campaigns
+    # Campaign history & batch overview are visible read-only to Business Owner
     hist_res = client.get("/api/campaigns?batch_day=MONDAY", headers=owner_headers)
     assert hist_res.status_code == 200
     assert len(hist_res.json()) >= 2
+    ov_res = client.get("/api/batches", headers=owner_headers)
+    assert ov_res.status_code == 200
+    assert ov_res.json()["batches"][0]["sent_this_week"] is True
 
 
 def test_meta_readiness_requires_approved_template_in_live_mode(client, admin_headers, owner_headers):

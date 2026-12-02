@@ -23,7 +23,6 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentTab, onSelectTab }) => 
 
   const ownerNav = [
     { id: 'dashboard', label: '6-Day Batches',      icon: LayoutGrid, highlight: true },
-    { id: 'compose',   label: 'Compose & Send',     icon: Send },
     { id: 'history',   label: 'Campaign History',   icon: History },
     { id: 'account',   label: 'Account',            icon: Settings },
   ];
@@ -85,14 +84,14 @@ export const Sidebar: React.FC<SidebarProps> = ({ currentTab, onSelectTab }) => 
       <div className="border-t border-slate-800 p-4">
         <div className="rounded-xl bg-slate-800/60 border border-slate-700/50 px-3 py-2.5">
           <div className="text-[11px] font-semibold text-slate-300 truncate">
-            Manual Batch Sending
+            {isSuperAdmin ? 'Manual Batch Sending' : 'Read-Only Campaign Portal'}
           </div>
           <div className="text-[10px] text-slate-500 mt-0.5 truncate">
             Mon–Sat &bull; 150 Customers/Day
           </div>
           <div className="mt-2 flex items-center gap-1.5 text-[10px] text-emerald-400 font-medium">
             <Radio className="h-3 w-3 shrink-0" />
-            Button-Triggered Only
+            {isSuperAdmin ? 'Super Admin Send Control' : 'Live Task & Delivery Status'}
           </div>
         </div>
       </div>

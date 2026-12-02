@@ -13,7 +13,7 @@ from app.schemas.schemas import (
     ManualCampaignSendRequest,
     MediaUploadResponse,
 )
-from app.security.auth import get_current_user
+from app.security.auth import get_current_user, require_super_admin
 from app.runtime_config import check_whatsapp_readiness
 from app.services.campaign_service import (
     CampaignReadinessError,
@@ -50,7 +50,7 @@ def get_campaign_readiness(
 async def upload_campaign_image(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_super_admin),
 ):
     filename = (file.filename or "").strip()
     ext = os.path.splitext(filename)[1].lower()
@@ -125,7 +125,7 @@ async def send_manual_campaign(
     req: ManualCampaignSendRequest,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_super_admin),
 ):
     try:
         campaign = CampaignService.create_manual_campaign(
@@ -244,7 +244,7 @@ def retry_failed_campaign_messages(
     campaign_id: int,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_super_admin),
 ):
     try:
         res = CampaignService.queue_failed_retries(db, campaign_id, current_user)
@@ -275,7 +275,7 @@ def retry_failed_campaign_messages(
 def simulate_campaign_webhooks(
     campaign_id: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_super_admin),
 ):
     try:
         return CampaignService.simulate_mock_webhooks(db, campaign_id)

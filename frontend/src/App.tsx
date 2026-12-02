@@ -121,12 +121,18 @@ const MainApp: React.FC = () => {
           />
         );
       case 'compose':
-        return (
+        return isSuperAdmin ? (
           <CampaignComposer
             selectedDay={selectedDay}
             onChangeDay={setSelectedDay}
             onBackToDashboard={() => setCurrentTab('dashboard')}
             onCampaignStarted={handleOpenCampaignProgress}
+            triggerToast={triggerToast}
+          />
+        ) : (
+          <BatchDashboard
+            onSelectDayForCompose={handleSelectDayForCompose}
+            onViewCampaignProgress={handleOpenCampaignProgress}
             triggerToast={triggerToast}
           />
         );

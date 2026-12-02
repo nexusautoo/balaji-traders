@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { api, resolveApiUrl } from '../services/api';
+import { useAuth } from '../contexts/AuthContext';
 import { CampaignProgressDetail, CampaignReadiness } from '../types';
 import {
   ArrowLeft, RefreshCw, RotateCcw, CheckCircle2, CheckCheck,
@@ -17,6 +18,8 @@ export const CampaignProgressView: React.FC<CampaignProgressViewProps> = ({
   onBack,
   triggerToast,
 }) => {
+  const { user } = useAuth();
+  const isSuperAdmin = user?.role === 'SUPER_ADMIN';
   const [detail, setDetail] = useState<CampaignProgressDetail | null>(null);
   const [readiness, setReadiness] = useState<CampaignReadiness | null>(null);
   const [statusFilter, setStatusFilter] = useState('');
@@ -106,7 +109,7 @@ export const CampaignProgressView: React.FC<CampaignProgressViewProps> = ({
         </button>
 
         <div className="flex flex-wrap items-center gap-2">
-          {isMock && c.submitted_count > c.read_count && (
+          {isSuperAdmin && isMock && c.submitted_count > c.read_count && (
             <button
               onClick={handleSimulateWebhooks}
               disabled={isSimulating}
@@ -117,7 +120,7 @@ export const CampaignProgressView: React.FC<CampaignProgressViewProps> = ({
             </button>
           )}
 
-          {c.failed_count > 0 && (
+          {isSuperAdmin && c.failed_count > 0 && (
             <button
               onClick={handleRetryFailed}
               disabled={isRetrying}

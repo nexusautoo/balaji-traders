@@ -221,8 +221,11 @@ export const CampaignComposer: React.FC<CampaignComposerProps> = ({
               placeholder="Type your promotional offer or product announcement here..."
               className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white p-3 text-sm text-slate-900 placeholder-slate-400 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
             />
-            <p className="mt-1 text-[11px] text-slate-400">
-              Sent via approved WhatsApp Marketing template with customer name personalization.
+            <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+              Customer names are <strong>automatically fetched &amp; placed</strong> into <code className="font-mono">Hello {'{{1}}'}</code> for all {batchData?.total_customers ?? 150} recipients.
+              {uploadedMedia
+                ? ' Your uploaded photo + text are combined into 1 single WhatsApp Marketing template message (single-message pricing).'
+                : ''}
             </p>
           </div>
 

@@ -1,7 +1,7 @@
 import os
 import asyncio
-from typing import List
-from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Query, Response, UploadFile
+from typing import List, Optional
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Header, HTTPException, Query, Response, UploadFile, status
 from sqlalchemy.orm import Session, joinedload
 
 from app.database import get_db, SessionLocal
@@ -14,10 +14,12 @@ from app.schemas.schemas import (
     MediaUploadResponse,
 )
 from app.security.auth import get_current_user, require_super_admin
+from app.security.rate_limit import rate_limiter, get_client_ip
 from app.runtime_config import check_whatsapp_readiness
 from app.services.campaign_service import (
     CampaignReadinessError,
     CampaignService,
+    ConcurrentCampaignError,
     DuplicateWeekConfirmationError,
     serialize_campaign_summary,
 )
@@ -52,7 +54,7 @@ async def upload_campaign_image(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_super_admin),
 ):
-    filename = (file.filename or "").strip()
+    filename = os.path.basename((file.filename or "").strip())
     ext = os.path.splitext(filename)[1].lower()
     if ext not in ALLOWED_IMAGE_EXTENSIONS:
         raise HTTPException(status_code=400, detail="Only JPG, JPEG, and PNG images are allowed.")
@@ -61,11 +63,20 @@ async def upload_campaign_image(
     if content_type and content_type not in ALLOWED_IMAGE_MIME_TYPES:
         raise HTTPException(status_code=400, detail="Invalid image MIME type. Only JPG, JPEG, and PNG are allowed.")
 
-    data = await file.read()
+    chunks = []
+    total_bytes = 0
+    while True:
+        chunk = await file.read(512 * 1024)
+        if not chunk:
+            break
+        total_bytes += len(chunk)
+        if total_bytes > MAX_IMAGE_BYTES:
+            raise HTTPException(status_code=400, detail="Image size exceeds Meta WhatsApp 5 MB limit.")
+        chunks.append(chunk)
+    data = b"".join(chunks)
+
     if not data:
         raise HTTPException(status_code=400, detail="Uploaded image file is empty.")
-    if len(data) > MAX_IMAGE_BYTES:
-        raise HTTPException(status_code=400, detail="Image size exceeds Meta WhatsApp 5 MB limit.")
     if not _is_valid_image_signature(data, ext):
         raise HTTPException(status_code=400, detail="File content does not match a valid JPG/PNG image.")
 
@@ -94,6 +105,7 @@ async def upload_campaign_image(
 def get_campaign_media(
     media_id: int,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     media = db.query(CampaignMedia).filter(CampaignMedia.id == media_id).first()
     if not media:
@@ -120,15 +132,24 @@ def get_campaign_history(
     return results
 
 
-@router.post("/send", response_model=CampaignSummaryResponse)
+@router.post("/send", response_model=CampaignSummaryResponse, status_code=status.HTTP_202_ACCEPTED)
 async def send_manual_campaign(
     req: ManualCampaignSendRequest,
     background_tasks: BackgroundTasks,
+    response: Response,
+    x_idempotency_key: Optional[str] = Header(None, alias="X-Idempotency-Key"),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_super_admin),
 ):
+    rate_limiter.check(
+        key=f"send:{current_user.id}",
+        max_attempts=15,
+        window_seconds=900,
+        detail="Too many campaign launch requests. Please wait a few minutes before starting another campaign.",
+    )
+    eff_key = x_idempotency_key or req.idempotency_key
     try:
-        campaign = CampaignService.create_manual_campaign(
+        campaign, already_existed = CampaignService.create_manual_campaign(
             db=db,
             batch_day=req.batch_day,
             message_text=req.message_text,
@@ -136,6 +157,7 @@ async def send_manual_campaign(
             media_id=req.media_id,
             campaign_name=req.campaign_name,
             confirm_duplicate_week=req.confirm_duplicate_week,
+            idempotency_key=eff_key,
         )
     except DuplicateWeekConfirmationError as dup_err:
         raise HTTPException(
@@ -148,6 +170,8 @@ async def send_manual_campaign(
                 "message": str(dup_err),
             },
         )
+    except ConcurrentCampaignError as conc_err:
+        raise HTTPException(status_code=409, detail=str(conc_err))
     except CampaignReadinessError as ready_err:
         raise HTTPException(
             status_code=400,
@@ -159,6 +183,10 @@ async def send_manual_campaign(
         )
     except ValueError as val_err:
         raise HTTPException(status_code=400, detail=str(val_err))
+
+    if already_existed:
+        response.status_code = status.HTTP_200_OK
+        return serialize_campaign_summary(db, campaign, already_existed=True)
 
     # Schedule controlled async background dispatch using the active DB session factory
     session_factory = lambda: SessionLocal()
@@ -177,7 +205,7 @@ async def send_manual_campaign(
         session_factory,
     )
 
-    return serialize_campaign_summary(db, campaign)
+    return serialize_campaign_summary(db, campaign, already_existed=False)
 
 
 @router.get("/{campaign_id}/progress", response_model=CampaignProgressDetailResponse)
@@ -226,8 +254,10 @@ def get_campaign_progress(
             phone_number=m.phone_number,
             status=m.status,
             whatsapp_message_id=m.whatsapp_message_id,
+            error_code=m.error_code,
             failure_reason=m.failure_reason,
             retry_count=m.retry_count or 0,
+            last_retry_at=m.last_retry_at,
             sent_at=m.sent_at,
             delivered_at=m.delivered_at,
             read_at=m.read_at,
@@ -239,7 +269,7 @@ def get_campaign_progress(
     return CampaignProgressDetailResponse(campaign=summary, recipients=recipients)
 
 
-@router.post("/{campaign_id}/retry-failed")
+@router.post("/{campaign_id}/retry-failed", status_code=status.HTTP_202_ACCEPTED)
 def retry_failed_campaign_messages(
     campaign_id: int,
     background_tasks: BackgroundTasks,

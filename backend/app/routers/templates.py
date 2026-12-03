@@ -41,7 +41,13 @@ def update_template(
     if req.body_text is not None:
         tmpl.body_text = req.body_text
     if req.approval_status is not None:
-        tmpl.approval_status = req.approval_status.upper()
+        requested_status = req.approval_status.upper()
+        if requested_status == "APPROVED":
+            raise HTTPException(
+                status_code=400,
+                detail="Manual template approval is disabled. Use 'Sync Meta Templates' to pull verified APPROVED status from Meta WhatsApp Manager.",
+            )
+        tmpl.approval_status = requested_status
     if req.is_active is not None:
         tmpl.is_active = req.is_active
 

@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { api } from '../../services/api';
 import { MessageTemplate } from '../../types';
 import {
-  Radio, Save, Lock, HardDrive, ShieldAlert, CheckCircle2,
+  Radio, Save, Lock, HardDrive, ShieldAlert,
   FileText, RefreshCw, Send, PlugZap
 } from 'lucide-react';
 
@@ -45,15 +45,35 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ triggerToast }) => {
       setSettingsData(res);
       setDiagnostics(diag);
       setTemplates(tmpls);
-    } catch (e) {
-      console.error(e);
+    } catch {
+      // handled cleanly
     } finally {
       setIsLoading(false);
     }
   };
 
   useEffect(() => {
-    fetchSettings();
+    let active = true;
+    (async () => {
+      try {
+        const [res, diag, tmpls] = await Promise.all([
+          api.getSettings(),
+          api.getSettingsDiagnostics().catch(() => null),
+          api.getTemplates().catch(() => []),
+        ]);
+        if (!active) return;
+        setSettingsData(res);
+        setDiagnostics(diag);
+        setTemplates(tmpls);
+      } catch {
+        // handled cleanly
+      } finally {
+        if (active) setIsLoading(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
   }, []);
 
   const handleManualBackup = async () => {
@@ -129,17 +149,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ triggerToast }) => {
       triggerToast(err?.message || 'Single test send failed', 'error');
     } finally {
       setIsSendingTest(false);
-    }
-  };
-
-  const handleToggleTemplateApproval = async (tmpl: MessageTemplate) => {
-    const nextStatus = tmpl.approval_status === 'APPROVED' ? 'PENDING' : 'APPROVED';
-    try {
-      await api.updateTemplate(tmpl.id, { approval_status: nextStatus });
-      triggerToast(`Template "${tmpl.template_name}" marked ${nextStatus}.`, 'success');
-      fetchSettings();
-    } catch (err: any) {
-      triggerToast(err.message || 'Failed to update template status', 'error');
     }
   };
 
@@ -244,8 +253,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ triggerToast }) => {
       )}
 
       {/* WhatsApp Meta Cloud API Settings */}
-      <form onSubmit={handleSave} className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-slate-900 space-y-4">
-        <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3 dark:border-slate-800">
+      <form onSubmit={handleSave} className="rounded-xl border border-slate-200 bg-white p-4 sm:p-6 shadow-xs dark:border-slate-800 dark:bg-slate-900 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3 dark:border-slate-800">
           <div className="flex items-center gap-2">
             <Radio className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />
             <h3 className="text-sm font-bold text-slate-900 dark:text-white">
@@ -394,7 +403,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ triggerToast }) => {
       </form>
 
       {/* Send 1 Test Message Before Sending to 150 Customers */}
-      <form onSubmit={handleSendSingleTest} className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-slate-900 space-y-4">
+      <form onSubmit={handleSendSingleTest} className="rounded-xl border border-slate-200 bg-white p-4 sm:p-6 shadow-xs dark:border-slate-800 dark:bg-slate-900 space-y-4">
         <div className="flex items-center gap-2 border-b border-slate-100 pb-3 dark:border-slate-800">
           <Send className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />
           <h3 className="text-sm font-bold text-slate-900 dark:text-white">
@@ -402,7 +411,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ triggerToast }) => {
           </h3>
         </div>
         <p className="text-xs text-slate-500 dark:text-slate-400">
-          Sends <strong>only 1 message</strong> to your own WhatsApp number using the active mode ({diagnostics?.effective_provider?.toUpperCase() || 'TEST'}) so you can confirm template formatting without billing 150 contacts.
+          Sends <strong>only 1 message</strong> to your own WhatsApp number using the active mode (
+          {isLoading || !diagnostics
+            ? 'Loading mode...'
+            : diagnostics.effective_provider === 'meta'
+            ? 'LIVE META API'
+            : 'SANDBOX / MOCK MODE'}
+          ) so you can confirm template formatting without billing 150 contacts.
         </p>
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <div>
@@ -440,15 +455,26 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ triggerToast }) => {
       </form>
 
       {/* Meta Approved Marketing Templates */}
-      <div className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-slate-900 space-y-4">
-        <div className="flex items-center gap-2 border-b border-slate-100 pb-3 dark:border-slate-800">
-          <FileText className="h-5 w-5 text-blue-600 dark:text-blue-400" />
-          <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-            Meta Marketing Templates Status
-          </h3>
+      <div className="rounded-xl border border-slate-200 bg-white p-4 sm:p-6 shadow-xs dark:border-slate-800 dark:bg-slate-900 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3 dark:border-slate-800">
+          <div className="flex items-center gap-2">
+            <FileText className="h-5 w-5 text-blue-600 dark:text-blue-400" />
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+              Meta Marketing Templates Status
+            </h3>
+          </div>
+          <button
+            type="button"
+            onClick={handleSyncMetaTemplates}
+            disabled={isSyncingTemplates || isLoading}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-bold text-blue-700 hover:bg-blue-100 disabled:opacity-50 dark:border-blue-900 dark:bg-blue-950/50 dark:text-blue-300"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${isSyncingTemplates ? 'animate-spin' : ''}`} />
+            <span>{isSyncingTemplates ? 'Syncing from Meta...' : 'Sync Templates from Meta'}</span>
+          </button>
         </div>
         <p className="text-xs text-slate-500 dark:text-slate-400">
-          Only toggle a template to <strong>APPROVED</strong> after Meta WhatsApp Manager approves the matching template in your WABA.
+          Template approval status comes directly from your Meta WhatsApp Business Account via <strong>Sync Templates from Meta</strong>. Live sends are blocked unless the selected template is <strong className="text-emerald-600">APPROVED</strong> by Meta.
         </p>
 
         <div className="space-y-3">
@@ -477,15 +503,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ triggerToast }) => {
                 </div>
                 <p className="text-[11px] text-slate-500 mt-1 whitespace-pre-line">{t.body_text}</p>
               </div>
-
-              <button
-                type="button"
-                onClick={() => handleToggleTemplateApproval(t)}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
-              >
-                <CheckCircle2 className="h-3.5 w-3.5" />
-                <span>{t.approval_status === 'APPROVED' ? 'Mark Pending' : 'Mark Meta Approved'}</span>
-              </button>
+              {t.meta_template_id && (
+                <span className="text-[10px] font-mono text-slate-400">
+                  Meta ID: {t.meta_template_id}
+                </span>
+              )}
             </div>
           ))}
         </div>

@@ -1,12 +1,16 @@
+import os
+import asyncio
 from pathlib import Path
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from contextlib import asynccontextmanager
 
 from app.config import settings
+from app.database import SessionLocal
 from app.init_db import init_database
+from app.services.campaign_service import CampaignService
 
 from app.routers import (
     auth, batches, campaigns, templates,
@@ -20,12 +24,24 @@ async def lifespan(app: FastAPI):
         print("[SECURITY WARNING] Default SECRET_KEY detected! Set a strong random SECRET_KEY in .env before deploying live.")
     print("[STARTUP] Initializing Balaji Traders database (Manual Campaign System)...")
     init_database()
+
+    # Recover any DB-backed campaigns interrupted by a host restart
+    db = SessionLocal()
+    try:
+        resumed_ids = CampaignService.recover_interrupted_campaigns(db, SessionLocal)
+        for cid in resumed_ids:
+            asyncio.create_task(CampaignService.process_campaign_dispatch(cid, lambda: SessionLocal()))
+    except Exception as exc:
+        print(f"[STARTUP] Campaign recovery skipped: {exc}")
+    finally:
+        db.close()
+
     # Notice: NO automatic scheduler or time-based background sending is started.
     yield
     print("[SHUTDOWN] Server shutting down.")
 
 
-is_prod = settings.ENVIRONMENT.lower() == "production"
+is_prod = settings.ENVIRONMENT.lower() == "production" or os.getenv("RENDER", "").lower() == "true"
 app = FastAPI(
     title=settings.PROJECT_NAME,
     version=settings.PROJECT_VERSION,
@@ -35,15 +51,52 @@ app = FastAPI(
     lifespan=lifespan
 )
 
-# CORS Middleware (preserve Vercel + local frontend support)
+# Strict CORS policy: exact production origin in production; localhost allowed only in development
+if is_prod:
+    allowed_origins = [
+        origin for origin in settings.BACKEND_CORS_ORIGINS
+        if origin.startswith("https://") and "localhost" not in origin and "127.0.0.1" not in origin
+    ]
+    if settings.PRODUCTION_CORS_ORIGIN not in allowed_origins:
+        allowed_origins.insert(0, settings.PRODUCTION_CORS_ORIGIN)
+else:
+    allowed_origins = list(settings.BACKEND_CORS_ORIGINS)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=settings.BACKEND_CORS_ORIGINS if settings.BACKEND_CORS_ORIGINS else ["*"],
-    allow_origin_regex=r"https://.*\.vercel\.app",
+    allow_origins=allowed_origins,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Idempotency-Key"],
 )
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob:; "
+        "font-src 'self' data:; "
+        "connect-src 'self' https://balaji-traders-cr2r.onrender.com; "
+        "object-src 'none'; "
+        "base-uri 'self'; "
+        "frame-ancestors 'none';"
+    )
+    return response
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    if is_prod:
+        return JSONResponse(status_code=500, content={"detail": "Internal server error"})
+    return JSONResponse(status_code=500, content={"detail": "Internal server error"})
 
 # Mount active API routers (manual batch campaign system only)
 app.include_router(auth.router, prefix=settings.API_V1_STR)

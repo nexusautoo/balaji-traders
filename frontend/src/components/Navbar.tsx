@@ -1,7 +1,7 @@
 import React from 'react';
-import { useAuth } from '../contexts/AuthContext';
+import { useAuth } from '../contexts/useAuth';
 import {
-  Bell, Sun, Moon, LogOut, ShieldCheck, RefreshCw, Building2
+  Bell, Sun, Moon, LogOut, ShieldCheck, RefreshCw, Building2, Menu
 } from 'lucide-react';
 import { SystemNotification } from '../types';
 
@@ -10,8 +10,7 @@ interface NavbarProps {
   notifications: SystemNotification[];
   onRefresh: () => void;
   onOpenNotifications: () => void;
-  currentTab?: string;
-  onSelectTab?: (tab: string) => void;
+  onOpenMobileMenu?: () => void;
 }
 
 export const Navbar: React.FC<NavbarProps> = ({
@@ -19,43 +18,40 @@ export const Navbar: React.FC<NavbarProps> = ({
   notifications,
   onRefresh,
   onOpenNotifications,
-  currentTab,
-  onSelectTab,
+  onOpenMobileMenu,
 }) => {
   const { user, logout, theme, toggleTheme } = useAuth();
   const unreadCount = notifications.filter((n) => !n.is_read).length;
   const isSuperAdmin = user?.role === 'SUPER_ADMIN';
 
-  const mobileTabs = isSuperAdmin
-    ? [
-        { id: 'dashboard', label: 'Batches' },
-        { id: 'compose', label: 'Compose' },
-        { id: 'history', label: 'History' },
-        { id: 'customers', label: 'Data' },
-        { id: 'settings', label: 'Settings' },
-      ]
-    : [
-        { id: 'dashboard', label: 'Batches' },
-        { id: 'history', label: 'History' },
-        { id: 'account', label: 'Account' },
-      ];
-
   return (
     <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur dark:border-slate-800 dark:bg-slate-900/95">
-      <div className="flex h-16 w-full items-center justify-between px-4 sm:px-6">
-        <div className="min-w-0">
-          <h1 className="text-lg sm:text-xl font-bold tracking-tight text-slate-900 dark:text-white truncate">
-            {pageTitle}
-          </h1>
-          <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-            BALAJI TRADERS &bull; Manual WhatsApp Campaign System
-          </p>
+      <div className="flex h-16 w-full items-center justify-between gap-2 px-3 sm:px-6">
+        <div className="flex items-center gap-2.5 min-w-0">
+          {onOpenMobileMenu && (
+            <button
+              type="button"
+              onClick={onOpenMobileMenu}
+              aria-label="Open navigation menu"
+              className="md:hidden shrink-0 rounded-lg p-2 text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+            >
+              <Menu className="h-5 w-5" />
+            </button>
+          )}
+          <div className="min-w-0">
+            <h1 className="text-base sm:text-xl font-bold tracking-tight text-slate-900 dark:text-white truncate">
+              {pageTitle}
+            </h1>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+              BALAJI TRADERS &bull; Manual WhatsApp Campaign System
+            </p>
+          </div>
         </div>
 
-        <div className="flex items-center space-x-2 sm:space-x-3">
+        <div className="flex items-center space-x-1 sm:space-x-3 shrink-0">
           <button
             onClick={onRefresh}
-            title="Refresh"
+            title="Refresh & Clear Cache"
             className="rounded-lg p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-700 transition dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
           >
             <RefreshCw className="h-4 w-4" />
@@ -71,6 +67,7 @@ export const Navbar: React.FC<NavbarProps> = ({
 
           <button
             onClick={onOpenNotifications}
+            title="Notifications"
             className="relative rounded-lg p-2 text-slate-500 hover:bg-slate-100 hover:text-slate-700 transition dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
           >
             <Bell className="h-5 w-5" />
@@ -102,7 +99,7 @@ export const Navbar: React.FC<NavbarProps> = ({
             </div>
 
             <button
-              onClick={logout}
+              onClick={() => void logout()}
               title="Sign Out"
               className="flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 shadow-sm hover:bg-slate-50 hover:text-rose-600 transition dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700 dark:hover:text-rose-400"
             >
@@ -112,25 +109,6 @@ export const Navbar: React.FC<NavbarProps> = ({
           </div>
         </div>
       </div>
-
-      {/* Mobile Navigation Bar */}
-      {onSelectTab && (
-        <div className="flex md:hidden items-center gap-1 overflow-x-auto border-t border-slate-100 px-3 py-2 dark:border-slate-800">
-          {mobileTabs.map((tab) => (
-            <button
-              key={tab.id}
-              onClick={() => onSelectTab(tab.id)}
-              className={`shrink-0 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                currentTab === tab.id
-                  ? 'bg-blue-600 text-white'
-                  : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800'
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
-        </div>
-      )}
     </header>
   );
 };

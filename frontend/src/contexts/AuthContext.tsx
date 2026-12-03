@@ -1,25 +1,18 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { User } from '../types';
-import { api } from '../services/api';
-
-interface AuthContextType {
-  user: User | null;
-  token: string | null;
-  isAuthenticated: boolean;
-  isLoading: boolean;
-  login: (credentials: { username: string; password: string }) => Promise<User>;
-  logout: () => void;
-  theme: 'light' | 'dark';
-  toggleTheme: () => void;
-  refreshUser: () => Promise<void>;
-}
-
-const AuthContext = createContext<AuthContextType | undefined>(undefined);
+import { api, invalidateBatchCache } from '../services/api';
+import { AuthContext } from './useAuth';
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<User | null>(() => {
     const saved = localStorage.getItem('bt_auth_user');
-    return saved ? JSON.parse(saved) : null;
+    if (!saved) return null;
+    try {
+      return JSON.parse(saved);
+    } catch {
+      localStorage.removeItem('bt_auth_user');
+      return null;
+    }
   });
   const [token, setToken] = useState<string | null>(() => {
     return localStorage.getItem('bt_auth_token');
@@ -43,21 +36,39 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setTheme((prev) => (prev === 'light' ? 'dark' : 'light'));
   };
 
+  const clearLocalSession = useCallback(() => {
+    setUser(null);
+    setToken(null);
+    localStorage.removeItem('bt_auth_token');
+    localStorage.removeItem('bt_auth_user');
+    invalidateBatchCache();
+  }, []);
+
   useEffect(() => {
+    let active = true;
     const checkAuth = async () => {
       if (token) {
         try {
           const me = await api.getMe();
-          setUser(me);
-          localStorage.setItem('bt_auth_user', JSON.stringify(me));
-        } catch (e) {
-          logout();
+          if (active) {
+            setUser(me);
+            localStorage.setItem('bt_auth_user', JSON.stringify(me));
+          }
+        } catch {
+          if (active) {
+            clearLocalSession();
+          }
         }
       }
-      setIsLoading(false);
+      if (active) {
+        setIsLoading(false);
+      }
     };
     checkAuth();
-  }, [token]);
+    return () => {
+      active = false;
+    };
+  }, [token, clearLocalSession]);
 
   const login = async (credentials: { username: string; password: string }) => {
     const data = await api.login(credentials);
@@ -65,15 +76,20 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setUser(data.user);
     localStorage.setItem('bt_auth_token', data.access_token);
     localStorage.setItem('bt_auth_user', JSON.stringify(data.user));
+    invalidateBatchCache();
     return data.user;
   };
 
-  const logout = () => {
-    setUser(null);
-    setToken(null);
-    localStorage.removeItem('bt_auth_token');
-    localStorage.removeItem('bt_auth_user');
-  };
+  const logout = useCallback(async () => {
+    if (token) {
+      try {
+        await api.logout();
+      } catch {
+        // Best-effort server revocation
+      }
+    }
+    clearLocalSession();
+  }, [token, clearLocalSession]);
 
   const refreshUser = async () => {
     if (token) {
@@ -100,12 +116,4 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       {children}
     </AuthContext.Provider>
   );
-};
-
-export const useAuth = () => {
-  const context = useContext(AuthContext);
-  if (!context) {
-    throw new Error('useAuth must be used within an AuthProvider');
-  }
-  return context;
 };

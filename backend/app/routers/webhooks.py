@@ -1,32 +1,41 @@
-from fastapi import APIRouter, Request, Response, Query, Depends, HTTPException
-from sqlalchemy.orm import Session
+import os
+import hmac
 import datetime
 import json
+from fastapi import APIRouter, Request, Response, Query, Depends, HTTPException
+from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.database import get_db
 from app.models.models import WhatsAppMessage, Customer, Campaign
-from app.integrations.whatsapp_provider import get_whatsapp_provider, normalize_phone_number
+from app.integrations.whatsapp_provider import MetaWhatsAppCloudProvider, normalize_phone_number
 from app.runtime_config import get_effective_whatsapp_config, is_meta_app_secret_configured
 from app.services.campaign_service import recompute_campaign_counts
 
-router = APIRouter(prefix="/webhooks", tags=["Webhooks"])
+router = APIRouter(tags=["Webhooks"])
 
 
-@router.get("/whatsapp")
+@router.get("/webhooks/whatsapp")
+@router.get("/webhook")
 async def verify_whatsapp_webhook(
     request: Request,
     hub_mode: str = Query(None, alias="hub.mode"),
     hub_challenge: str = Query(None, alias="hub.challenge"),
     hub_verify_token: str = Query(None, alias="hub.verify_token")
 ):
-    if hub_mode == "subscribe" and hub_verify_token == settings.WHATSAPP_WEBHOOK_VERIFY_TOKEN:
-        print("[INFO] Meta WhatsApp Webhook verified successfully.")
-        return Response(content=hub_challenge, media_type="text/plain")
+    expected = settings.WHATSAPP_WEBHOOK_VERIFY_TOKEN or ""
+    if (
+        hub_mode == "subscribe"
+        and expected
+        and hub_verify_token
+        and hmac.compare_digest(hub_verify_token, expected)
+    ):
+        return Response(content=hub_challenge or "", media_type="text/plain")
     raise HTTPException(status_code=403, detail="Verification token mismatch")
 
 
-@router.post("/whatsapp")
+@router.post("/webhooks/whatsapp")
+@router.post("/webhook")
 async def process_whatsapp_webhook(
     request: Request,
     db: Session = Depends(get_db)
@@ -34,10 +43,18 @@ async def process_whatsapp_webhook(
     raw_body = await request.body()
 
     cfg = get_effective_whatsapp_config(db)
-    if cfg["effective_provider"] == "meta" and is_meta_app_secret_configured(db):
+    is_prod = settings.ENVIRONMENT.lower() == "production" or os.getenv("RENDER", "").lower() == "true"
+    must_verify_hmac = (
+        is_prod
+        or cfg["requested_provider"] == "meta"
+        or is_meta_app_secret_configured(db)
+    )
+    if must_verify_hmac:
+        if not is_meta_app_secret_configured(db):
+            raise HTTPException(status_code=403, detail="Meta App Secret is not configured for webhook verification")
         sig_header = request.headers.get("X-Hub-Signature-256", "")
-        provider = get_whatsapp_provider(db)
-        if not provider.verify_webhook_signature(raw_body, sig_header):
+        verifier = MetaWhatsAppCloudProvider(app_secret=cfg["app_secret"])
+        if not verifier.verify_webhook_signature(raw_body, sig_header):
             raise HTTPException(status_code=403, detail="Invalid Meta webhook signature")
 
     try:
@@ -59,30 +76,57 @@ async def process_whatsapp_webhook(
                 wamid = st.get("id")
                 status_str = st.get("status", "").upper()  # SENT, DELIVERED, READ, FAILED
 
+                msg = None
                 if wamid:
                     msg = db.query(WhatsAppMessage).filter(WhatsAppMessage.whatsapp_message_id == wamid).first()
-                    if msg:
-                        if status_str in ["SENT", "DELIVERED", "READ"]:
-                            # Preserve forward progression: SUBMITTED -> SENT -> DELIVERED -> READ
-                            rank = {"QUEUED": 0, "SENDING": 1, "SUBMITTED": 2, "SENT": 3, "DELIVERED": 4, "READ": 5}
-                            if rank.get(status_str, 0) >= rank.get(msg.status, 0):
-                                msg.status = status_str
-                            if status_str == "SENT" and not msg.sent_at:
-                                msg.sent_at = now
-                            if status_str == "DELIVERED" and not msg.delivered_at:
+                    if not msg and status_str in ["SENT", "DELIVERED", "READ"]:
+                        rec_phone = normalize_phone_number(st.get("recipient_id", ""))
+                        if rec_phone:
+                            msg = (
+                                db.query(WhatsAppMessage)
+                                .filter(
+                                    WhatsAppMessage.phone_number == rec_phone,
+                                    WhatsAppMessage.error_code == "TIMEOUT_UNCONFIRMED",
+                                    WhatsAppMessage.whatsapp_message_id.is_(None),
+                                )
+                                .order_by(WhatsAppMessage.id.desc())
+                                .first()
+                            )
+                            if msg:
+                                msg.whatsapp_message_id = wamid
+                                msg.error_code = None
+                                msg.failure_reason = None
+
+                if msg:
+                    if status_str in ["SENT", "DELIVERED", "READ"]:
+                        # Preserve forward progression: SUBMITTED -> SENT -> DELIVERED -> READ
+                        rank = {"QUEUED": 0, "SENDING": 1, "SUBMITTED": 2, "SENT": 3, "DELIVERED": 4, "READ": 5}
+                        if msg.status == "FAILED" and msg.whatsapp_message_id == wamid:
+                            msg.status = status_str
+                        elif rank.get(status_str, 0) >= rank.get(msg.status, 0):
+                            msg.status = status_str
+                        if status_str == "SENT" and not msg.sent_at:
+                            msg.sent_at = now
+                        if status_str == "DELIVERED" and not msg.delivered_at:
+                            msg.delivered_at = now
+                        if status_str == "READ":
+                            if not msg.delivered_at:
                                 msg.delivered_at = now
-                            if status_str == "READ":
-                                if not msg.delivered_at:
-                                    msg.delivered_at = now
-                                if not msg.read_at:
-                                    msg.read_at = now
-                        elif status_str == "FAILED":
-                            msg.status = "FAILED"
-                            errors = st.get("errors", [])
-                            err_desc = errors[0].get("title", "Delivery failure") if errors else "Delivery failed"
-                            msg.failure_reason = err_desc
-                        if msg.campaign_id:
-                            touched_campaign_ids.add(msg.campaign_id)
+                            if not msg.read_at:
+                                msg.read_at = now
+                    elif status_str == "FAILED" and msg.status not in ("DELIVERED", "READ"):
+                        msg.status = "FAILED"
+                        errors = st.get("errors", [])
+                        if errors and isinstance(errors[0], dict):
+                            code = str(errors[0].get("code") or "")
+                            title = errors[0].get("title") or "Delivery failure"
+                            detail_msg = (errors[0].get("error_data") or {}).get("details") or errors[0].get("message") or ""
+                            msg.error_code = code or None
+                            msg.failure_reason = f"[{code}] {title}: {detail_msg}".strip(": ") if detail_msg else f"[{code}] {title}".strip()
+                        else:
+                            msg.failure_reason = "Delivery failed"
+                    if msg.campaign_id:
+                        touched_campaign_ids.add(msg.campaign_id)
 
             # 2. Handle customer opt-out replies ("STOP" / "UNSUBSCRIBE")
             for incoming in value.get("messages", []):

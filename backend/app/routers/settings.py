@@ -25,8 +25,24 @@ from app.runtime_config import (
     is_meta_token_configured,
 )
 from app.security.auth import require_super_admin
+from app.security.crypto import encrypt_secret
 
 router = APIRouter(prefix="/settings", tags=["System Settings"])
+
+ALLOWED_SETTING_KEYS = {
+    "whatsapp_provider",
+    "whatsapp_phone_number_id",
+    "whatsapp_business_account_id",
+    "whatsapp_api_token",
+    "whatsapp_app_secret",
+    "promo_text_template_name",
+    "promo_image_template_name",
+    "promo_template_language",
+    "client_name",
+    "client_owner",
+    "vendor_name",
+    "vendor_contact",
+}
 
 
 class SingleTestSendRequest(BaseModel):
@@ -106,20 +122,24 @@ def update_settings(
 ):
     audit_details = {}
     for k, v in updates.items():
+        if k not in ALLOWED_SETTING_KEYS:
+            continue
         val_str = str(v or "").strip()
         if k in SECRET_SETTING_KEYS:
             # Ignore blank or masked inputs so existing secrets aren't erased
             if not val_str or set(val_str) <= {"*"}:
                 continue
             audit_details[k] = "***REDACTED***"
+            stored_val = val_str if val_str in _PLACEHOLDER_TOKENS or val_str == "mock_app_secret" else encrypt_secret(val_str, settings.SECRET_KEY)
         else:
             audit_details[k] = val_str
+            stored_val = val_str
 
         s = db.query(SystemSetting).filter(SystemSetting.key == k).first()
         if s:
-            s.value = val_str
+            s.value = stored_val
         else:
-            db.add(SystemSetting(key=k, value=val_str, description=f"Setting {k}"))
+            db.add(SystemSetting(key=k, value=stored_val, description=f"Setting {k}"))
 
     db.add(AuditLog(
         user_id=current_user.id,
@@ -165,7 +185,7 @@ async def test_meta_connection(
             err_msg = data.get("error", {}).get("message", f"HTTP {resp.status_code}")
             return {"success": False, "message": f"Meta API rejected credentials: {err_msg}"}
         except Exception as e:
-            return {"success": False, "message": f"Connection error contacting Meta Graph API: {e}"}
+            return {"success": False, "message": f"Connection error contacting Meta Graph API ({type(e).__name__})"}
 
 
 @router.post("/sync-meta-templates")
@@ -181,22 +201,52 @@ async def sync_meta_templates(
         raise HTTPException(status_code=400, detail="WhatsApp Business Account (WABA) ID is required to sync templates.")
 
     url = f"https://graph.facebook.com/{cfg['api_version']}/{cfg['account_id']}/message_templates"
-    params = {"fields": "id,name,status,category,language", "limit": 100}
+    params = {"fields": "id,name,status,category,language,components", "limit": 100}
     headers = {"Authorization": f"Bearer {cfg['api_token']}"}
 
+    all_remote = []
     async with httpx.AsyncClient(timeout=15.0) as client:
-        try:
-            resp = await client.get(url, params=params, headers=headers)
-            data = resp.json()
-        except Exception as e:
-            raise HTTPException(status_code=502, detail=f"Failed contacting Meta Graph API: {e}")
+        next_url = url
+        next_params = params
+        for _ in range(5):
+            try:
+                resp = await client.get(next_url, params=next_params, headers=headers)
+                data = resp.json()
+            except Exception:
+                raise HTTPException(status_code=502, detail="Failed contacting Meta Graph API to sync templates.")
 
-    if resp.status_code != 200 or "data" not in data:
-        err_msg = data.get("error", {}).get("message", f"HTTP {resp.status_code}")
-        raise HTTPException(status_code=400, detail=f"Meta API error: {err_msg}")
+            if resp.status_code != 200 or "data" not in data:
+                err_msg = data.get("error", {}).get("message", f"HTTP {resp.status_code}")
+                raise HTTPException(status_code=400, detail=f"Meta API error: {err_msg}")
 
-    by_name = {item.get("name"): item for item in data.get("data", []) if item.get("name")}
+            all_remote.extend(data.get("data", []))
+            next_url = (data.get("paging") or {}).get("next")
+            next_params = None
+            if not next_url:
+                break
+
+    by_name = {item.get("name"): item for item in all_remote if item.get("name")}
     synced = []
+
+    # Ensure configured promo template names exist locally if present in Meta
+    for tmpl_name, expected_header in (
+        (cfg["text_template_name"], "NONE"),
+        (cfg["image_template_name"], "IMAGE"),
+    ):
+        remote = by_name.get(tmpl_name)
+        if remote and not db.query(MessageTemplate).filter(MessageTemplate.template_name == tmpl_name).first():
+            db.add(MessageTemplate(
+                template_name=tmpl_name,
+                meta_template_id=str(remote.get("id") or ""),
+                category=str(remote.get("category") or "MARKETING").upper(),
+                language=remote.get("language") or cfg["template_language"],
+                header_type=expected_header,
+                body_text="Hello {{1}},\n\n{{2}}\n\nRegards,\nBALAJI TRADERS",
+                approval_status=str(remote.get("status") or "PENDING").upper(),
+                is_active=True,
+            ))
+            db.flush()
+
     local_templates = db.query(MessageTemplate).all()
     for tmpl in local_templates:
         remote = by_name.get(tmpl.template_name)

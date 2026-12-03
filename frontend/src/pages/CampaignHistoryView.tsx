@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { api, resolveApiUrl } from '../services/api';
+import { api } from '../services/api';
 import { CampaignSummary } from '../types';
-import { Eye, History, Image as ImageIcon } from 'lucide-react';
+import { AuthImage } from '../components/AuthImage';
+import { Eye, History } from 'lucide-react';
 
 interface CampaignHistoryViewProps {
   onViewCampaignProgress: (campaignId: number) => void;
@@ -14,26 +15,27 @@ export const CampaignHistoryView: React.FC<CampaignHistoryViewProps> = ({
   const [dayFilter, setDayFilter] = useState('');
   const [isLoading, setIsLoading] = useState(true);
 
-  const loadHistory = async () => {
-    setIsLoading(true);
-    try {
-      const res = await api.getCampaignHistory(dayFilter || undefined);
-      setCampaigns(res);
-    } catch (e) {
-      console.error(e);
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
   useEffect(() => {
-    loadHistory();
+    let active = true;
+    (async () => {
+      try {
+        const res = await api.getCampaignHistory(dayFilter || undefined);
+        if (active) setCampaigns(res);
+      } catch {
+        // handled gracefully
+      } finally {
+        if (active) setIsLoading(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
   }, [dayFilter]);
 
   return (
     <div className="space-y-6">
       {/* Header Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900">
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900">
         <div>
           <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
             <History className="h-4 w-4 text-blue-600" />
@@ -46,8 +48,11 @@ export const CampaignHistoryView: React.FC<CampaignHistoryViewProps> = ({
 
         <select
           value={dayFilter}
-          onChange={(e) => setDayFilter(e.target.value)}
-          className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+          onChange={(e) => {
+            setIsLoading(true);
+            setDayFilter(e.target.value);
+          }}
+          className="w-full sm:w-auto rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
         >
           <option value="">All Weekday Batches</option>
           <option value="MONDAY">Monday Batch</option>
@@ -71,6 +76,7 @@ export const CampaignHistoryView: React.FC<CampaignHistoryViewProps> = ({
                 <th className="px-4 py-3 font-semibold">Targets</th>
                 <th className="px-4 py-3 font-semibold">Submitted</th>
                 <th className="px-4 py-3 font-semibold">Delivered</th>
+                <th className="px-4 py-3 font-semibold">Read</th>
                 <th className="px-4 py-3 font-semibold">Failed</th>
                 <th className="px-4 py-3 font-semibold">Status</th>
                 <th className="px-4 py-3 font-semibold">Sent On</th>
@@ -80,13 +86,13 @@ export const CampaignHistoryView: React.FC<CampaignHistoryViewProps> = ({
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-slate-700 dark:text-slate-300">
               {isLoading ? (
                 <tr>
-                  <td colSpan={10} className="py-12 text-center text-slate-400">
+                  <td colSpan={11} className="py-12 text-center text-slate-400">
                     Loading campaign history...
                   </td>
                 </tr>
               ) : campaigns.length === 0 ? (
                 <tr>
-                  <td colSpan={10} className="py-12 text-center text-slate-400">
+                  <td colSpan={11} className="py-12 text-center text-slate-400">
                     No campaigns sent yet. Select any weekday batch from the dashboard to send your first campaign.
                   </td>
                 </tr>
@@ -104,8 +110,8 @@ export const CampaignHistoryView: React.FC<CampaignHistoryViewProps> = ({
                     </td>
                     <td className="px-4 py-3">
                       {c.image_preview_url ? (
-                        <img
-                          src={resolveApiUrl(c.image_preview_url)}
+                        <AuthImage
+                          src={c.image_preview_url}
                           alt={c.image_filename || 'Image'}
                           className="h-9 w-9 rounded object-cover border border-slate-200 dark:border-slate-700"
                         />
@@ -116,6 +122,7 @@ export const CampaignHistoryView: React.FC<CampaignHistoryViewProps> = ({
                     <td className="px-4 py-3 font-semibold">{c.target_count}</td>
                     <td className="px-4 py-3 font-semibold text-blue-600">{c.submitted_count}</td>
                     <td className="px-4 py-3 font-semibold text-emerald-600">{c.delivered_count}</td>
+                    <td className="px-4 py-3 font-semibold text-teal-600">{c.read_count ?? 0}</td>
                     <td className="px-4 py-3 font-semibold text-rose-600">{c.failed_count}</td>
                     <td className="px-4 py-3">
                       <span

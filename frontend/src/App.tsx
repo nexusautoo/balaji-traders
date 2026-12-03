@@ -1,11 +1,12 @@
-import React, { useState, useEffect } from 'react';
-import { AuthProvider, useAuth } from './contexts/AuthContext';
+import React, { useCallback, useEffect, useState } from 'react';
+import { AuthProvider } from './contexts/AuthContext';
+import { useAuth } from './contexts/useAuth';
 import { Login } from './pages/Login';
 import { Sidebar } from './components/Sidebar';
 import { Navbar } from './components/Navbar';
 import { NotificationDrawer } from './components/NotificationDrawer';
 import { BatchDay, SystemNotification } from './types';
-import { api } from './services/api';
+import { api, invalidateBatchCache } from './services/api';
 
 import { BatchDashboard } from './pages/BatchDashboard';
 import { CampaignComposer } from './pages/CampaignComposer';
@@ -31,11 +32,37 @@ const PAGE_TITLES: Record<string, string> = {
   account:   'Account Details',
 };
 
+function parseRoute(pathname: string): { tab: string; campaignId: number | null } {
+  const p = pathname.replace(/\/+$/, '') || '/';
+  if (p === '/compose') return { tab: 'compose', campaignId: null };
+  if (p === '/history') return { tab: 'history', campaignId: null };
+  if (p === '/customers') return { tab: 'customers', campaignId: null };
+  if (p === '/admin' || p === '/settings') return { tab: 'settings', campaignId: null };
+  if (p === '/account') return { tab: 'account', campaignId: null };
+  const progMatch = p.match(/^\/progress\/(\d+)$/);
+  if (progMatch) return { tab: 'progress', campaignId: Number(progMatch[1]) };
+  return { tab: 'dashboard', campaignId: null };
+}
+
+function pathForTab(tab: string, campaignId: number | null = null): string {
+  switch (tab) {
+    case 'compose':   return '/compose';
+    case 'history':   return '/history';
+    case 'customers': return '/customers';
+    case 'settings':  return '/admin';
+    case 'account':   return '/account';
+    case 'progress':  return campaignId ? `/progress/${campaignId}` : '/history';
+    default:          return '/dashboard';
+  }
+}
+
 const MainApp: React.FC = () => {
   const { user, isAuthenticated, isLoading } = useAuth();
-  const [currentTab, setCurrentTab] = useState<string>('dashboard');
+  const initialRoute = parseRoute(typeof window !== 'undefined' ? window.location.pathname : '/dashboard');
+  const [currentTab, setCurrentTab] = useState<string>(initialRoute.tab);
   const [selectedDay, setSelectedDay] = useState<BatchDay>('MONDAY');
-  const [activeCampaignId, setActiveCampaignId] = useState<number | null>(null);
+  const [activeCampaignId, setActiveCampaignId] = useState<number | null>(initialRoute.campaignId);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [notifications, setNotifications] = useState<SystemNotification[]>([]);
   const [isNotifOpen, setIsNotifOpen] = useState(false);
@@ -44,21 +71,79 @@ const MainApp: React.FC = () => {
 
   const isSuperAdmin = user?.role === 'SUPER_ADMIN';
 
-  const fetchNotifications = async () => {
+  const navigateTo = useCallback((tab: string, campaignId: number | null = null, replace: boolean = false) => {
+    const safeTab =
+      !isSuperAdmin && (tab === 'compose' || tab === 'customers' || tab === 'settings')
+        ? 'dashboard'
+        : tab;
+    setCurrentTab(safeTab);
+    if (safeTab === 'progress') {
+      setActiveCampaignId(campaignId);
+    }
+    const targetPath = pathForTab(safeTab, campaignId);
+    if (typeof window !== 'undefined' && window.location.pathname !== targetPath) {
+      if (replace) {
+        window.history.replaceState(null, '', targetPath);
+      } else {
+        window.history.pushState(null, '', targetPath);
+      }
+    }
+  }, [isSuperAdmin]);
+
+  // Enforce client-side URL route guards & browser back/forward navigation
+  useEffect(() => {
+    if (isLoading) return;
+    if (!isAuthenticated) {
+      if (window.location.pathname !== '/login') {
+        window.history.replaceState(null, '', '/login');
+      }
+      return;
+    }
+
+    const p = window.location.pathname.replace(/\/+$/, '') || '/';
+    const syncTimer = setTimeout(() => {
+      if (p === '/' || p === '/login') {
+        navigateTo('dashboard', null, true);
+      } else {
+        const parsed = parseRoute(p);
+        navigateTo(parsed.tab, parsed.campaignId, true);
+      }
+    }, 0);
+
+    const onPopState = () => {
+      const parsed = parseRoute(window.location.pathname);
+      navigateTo(parsed.tab, parsed.campaignId, true);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => {
+      clearTimeout(syncTimer);
+      window.removeEventListener('popstate', onPopState);
+    };
+  }, [isAuthenticated, isLoading, navigateTo]);
+
+  const fetchNotifications = useCallback(async () => {
     if (!isAuthenticated) return;
     try {
       const res = await api.getNotifications();
       setNotifications(res);
-    } catch (e) {
-      console.error(e);
+    } catch {
+      // Quietly handle transient polling errors
     }
-  };
+  }, [isAuthenticated]);
 
   useEffect(() => {
-    fetchNotifications();
-    const interval = setInterval(fetchNotifications, 20000);
-    return () => clearInterval(interval);
-  }, [isAuthenticated]);
+    if (!isAuthenticated) return;
+    const t = setTimeout(() => {
+      void fetchNotifications();
+    }, 0);
+    const interval = setInterval(() => {
+      void fetchNotifications();
+    }, 20000);
+    return () => {
+      clearTimeout(t);
+      clearInterval(interval);
+    };
+  }, [isAuthenticated, fetchNotifications]);
 
   const handleMarkNotifRead = async (id: number) => {
     try {
@@ -66,8 +151,8 @@ const MainApp: React.FC = () => {
       setNotifications((prev) =>
         prev.map((n) => (n.id === id ? { ...n, is_read: true } : n))
       );
-    } catch (e) {
-      console.error(e);
+    } catch {
+      // ignore
     }
   };
 
@@ -81,12 +166,11 @@ const MainApp: React.FC = () => {
 
   const handleSelectDayForCompose = (day: BatchDay) => {
     setSelectedDay(day);
-    setCurrentTab('compose');
+    navigateTo('compose');
   };
 
   const handleOpenCampaignProgress = (campaignId: number) => {
-    setActiveCampaignId(campaignId);
-    setCurrentTab('progress');
+    navigateTo('progress', campaignId);
   };
 
   if (isLoading) {
@@ -106,7 +190,7 @@ const MainApp: React.FC = () => {
       return (
         <CampaignProgressView
           campaignId={activeCampaignId}
-          onBack={() => setCurrentTab('dashboard')}
+          onBack={() => navigateTo('dashboard')}
           triggerToast={triggerToast}
         />
       );
@@ -126,7 +210,7 @@ const MainApp: React.FC = () => {
           <CampaignComposer
             selectedDay={selectedDay}
             onChangeDay={setSelectedDay}
-            onBackToDashboard={() => setCurrentTab('dashboard')}
+            onBackToDashboard={() => navigateTo('dashboard')}
             onCampaignStarted={handleOpenCampaignProgress}
             triggerToast={triggerToast}
           />
@@ -171,9 +255,9 @@ const MainApp: React.FC = () => {
   const pageTitle = PAGE_TITLES[currentTab] || '6-Day Customer Batches';
 
   return (
-    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex">
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex overflow-x-hidden">
       {/* Toast Notifications */}
-      <div className="fixed bottom-5 right-5 z-50 flex flex-col gap-2 pointer-events-none">
+      <div className="fixed bottom-5 right-5 z-50 flex flex-col gap-2 pointer-events-none max-w-[90vw]">
         {toasts.map((t) => (
           <div
             key={t.id}
@@ -188,31 +272,36 @@ const MainApp: React.FC = () => {
         ))}
       </div>
 
-      {/* Fixed Sidebar */}
-      <Sidebar currentTab={currentTab} onSelectTab={setCurrentTab} />
+      {/* Responsive Sidebar + Mobile Drawer */}
+      <Sidebar
+        currentTab={currentTab}
+        onSelectTab={(tab) => navigateTo(tab)}
+        mobileOpen={mobileMenuOpen}
+        onCloseMobile={() => setMobileMenuOpen(false)}
+      />
 
       {/* Main Content */}
-      <div className="flex-1 flex flex-col md:pl-64 min-h-screen w-full">
+      <div className="flex-1 flex flex-col md:pl-64 min-h-screen w-full min-w-0">
         <Navbar
           pageTitle={pageTitle}
           notifications={notifications}
           onRefresh={() => {
-            fetchNotifications();
+            invalidateBatchCache();
+            void fetchNotifications();
             setRefreshTick((t) => t + 1);
           }}
           onOpenNotifications={() => setIsNotifOpen(true)}
-          currentTab={currentTab}
-          onSelectTab={setCurrentTab}
+          onOpenMobileMenu={() => setMobileMenuOpen(true)}
         />
 
-        <main className="flex-1 overflow-y-auto p-4 sm:p-6">
+        <main className="flex-1 overflow-y-auto p-3 sm:p-6">
           <div key={refreshTick} className="max-w-7xl mx-auto w-full">
             {renderContent()}
           </div>
         </main>
 
         <footer className="border-t border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-slate-900/80 px-6 py-3 text-center text-[11px] text-slate-500 dark:text-slate-400">
-          &copy; {new Date().getFullYear()} Powered and Developed by{' '}
+          &copy; 2026 Powered and Developed by{' '}
           <span className="font-semibold text-slate-700 dark:text-slate-200">Nexus Solutions</span>
           {' '}&bull; Balaji Traders WhatsApp Campaign System
         </footer>

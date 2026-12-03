@@ -101,11 +101,25 @@ def client():
 
 @pytest.fixture
 def admin_headers():
-    token = create_access_token(data={"sub": "nexus_admin_test", "role": UserRole.SUPER_ADMIN, "user_id": 1})
+    db = TestingSessionLocal()
+    try:
+        u = db.query(User).filter(User.username == "nexus_admin_test").first()
+        tv = u.token_version if u else 1
+        uid = u.id if u else 1
+    finally:
+        db.close()
+    token = create_access_token(data={"sub": "nexus_admin_test", "role": UserRole.SUPER_ADMIN, "user_id": uid, "tv": tv})
     return {"Authorization": f"Bearer {token}"}
 
 
 @pytest.fixture
 def owner_headers():
-    token = create_access_token(data={"sub": "balaji_owner_test", "role": UserRole.BUSINESS_OWNER, "user_id": 2})
+    db = TestingSessionLocal()
+    try:
+        u = db.query(User).filter(User.username == "balaji_owner_test").first()
+        tv = u.token_version if u else 1
+        uid = u.id if u else 2
+    finally:
+        db.close()
+    token = create_access_token(data={"sub": "balaji_owner_test", "role": UserRole.BUSINESS_OWNER, "user_id": uid, "tv": tv})
     return {"Authorization": f"Bearer {token}"}

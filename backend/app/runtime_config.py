@@ -2,6 +2,7 @@ from typing import Dict, Optional
 from sqlalchemy.orm import Session
 from app.config import settings
 from app.models.models import SystemSetting, MessageTemplate
+from app.security.crypto import decrypt_secret
 
 _PLACEHOLDER_PHONE_IDS = {"", "109876543210123", "mock_phone_number_id", "your_meta_phone_number_id_here"}
 _PLACEHOLDER_WABA_IDS = {"", "987654321098765", "mock_waba_id", "your_whatsapp_business_account_id_here"}
@@ -29,8 +30,9 @@ def _pick_non_placeholder(primary: str, fallback: str, placeholders: set) -> str
 
 def get_effective_api_token(db: Optional[Session] = None, setting_map: Optional[Dict[str, str]] = None) -> str:
     smap = setting_map if setting_map is not None else get_setting_map(db)
+    stored = decrypt_secret(smap.get("whatsapp_api_token", ""), settings.SECRET_KEY)
     return _pick_non_placeholder(
-        smap.get("whatsapp_api_token", ""),
+        stored,
         settings.WHATSAPP_API_TOKEN or "",
         _PLACEHOLDER_TOKENS,
     )
@@ -38,8 +40,9 @@ def get_effective_api_token(db: Optional[Session] = None, setting_map: Optional[
 
 def get_effective_app_secret(db: Optional[Session] = None, setting_map: Optional[Dict[str, str]] = None) -> str:
     smap = setting_map if setting_map is not None else get_setting_map(db)
+    stored = decrypt_secret(smap.get("whatsapp_app_secret", ""), settings.SECRET_KEY)
     return _pick_non_placeholder(
-        smap.get("whatsapp_app_secret", ""),
+        stored,
         settings.WHATSAPP_APP_SECRET or "",
         _PLACEHOLDER_APP_SECRETS,
     )
@@ -122,13 +125,13 @@ def check_whatsapp_readiness(db: Session, has_image: bool = False) -> Dict[str, 
             blockers.append("WhatsApp Phone Number ID is missing. Add your live Meta Phone Number ID in WhatsApp & Admin settings or Render env.")
         if not has_image and not text_approved:
             blockers.append(
-                f"Marketing text template '{cfg['text_template_name']}' is not marked APPROVED yet. "
-                "Create & approve it in Meta WhatsApp Manager, then click Sync Templates / Mark Meta Approved in WhatsApp & Admin."
+                f"Marketing text template '{cfg['text_template_name']}' is not APPROVED yet. "
+                "Create & approve it in Meta WhatsApp Manager, then click 'Sync Templates from Meta' in WhatsApp & Admin."
             )
         if has_image and not image_approved:
             blockers.append(
-                f"Marketing image-header template '{cfg['image_template_name']}' is not marked APPROVED with an IMAGE header yet. "
-                "Create & approve it in Meta WhatsApp Manager, then click Sync Templates / Mark Meta Approved in WhatsApp & Admin."
+                f"Marketing image-header template '{cfg['image_template_name']}' is not APPROVED with an IMAGE header yet. "
+                "Create & approve it in Meta WhatsApp Manager, then click 'Sync Templates from Meta' in WhatsApp & Admin."
             )
     else:
         if token_ready and phone_ready:
@@ -145,7 +148,7 @@ def check_whatsapp_readiness(db: Session, has_image: bool = False) -> Dict[str, 
             )
 
     can_send_live = (cfg["effective_provider"] == "meta") and (len(blockers) == 0)
-    can_send = True if cfg["effective_provider"] == "mock" else can_send_live
+    can_send = True if cfg["requested_provider"] == "mock" else can_send_live
 
     return {
         "requested_provider": cfg["requested_provider"],

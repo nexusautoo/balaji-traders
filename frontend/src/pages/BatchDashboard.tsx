@@ -1,6 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { api } from '../services/api';
-import { useAuth } from '../contexts/AuthContext';
+import { useAuth } from '../contexts/useAuth';
 import {
   BatchCard, BatchDay, BatchRecipientItem, BatchesOverviewResponse, CampaignReadiness
 } from '../types';
@@ -14,6 +14,10 @@ interface BatchDashboardProps {
   onSelectDayForCompose: (day: BatchDay) => void;
   onViewCampaignProgress: (campaignId: number) => void;
   triggerToast: (msg: string, type?: 'success' | 'error') => void;
+}
+
+function formatDayTitle(day: string): string {
+  return day ? day.charAt(0).toUpperCase() + day.slice(1).toLowerCase() : '';
 }
 
 export const BatchDashboard: React.FC<BatchDashboardProps> = ({
@@ -33,6 +37,47 @@ export const BatchDashboard: React.FC<BatchDashboardProps> = ({
   const [inspectLoading, setInspectLoading] = useState(false);
   const [inspectSearch, setInspectSearch] = useState('');
 
+  const loadData = useCallback(async (forceRefresh: boolean = false) => {
+    try {
+      const [bRes, rRes] = await Promise.all([
+        api.getBatchesOverview(forceRefresh),
+        api.getCampaignReadiness(false),
+      ]);
+      setOverview(bRes);
+      setReadiness(rRes);
+    } catch (err: any) {
+      triggerToast(err?.message || 'Failed to load batch overview', 'error');
+    } finally {
+      setIsLoading(false);
+    }
+  }, [triggerToast]);
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const [bRes, rRes] = await Promise.all([
+          api.getBatchesOverview(false),
+          api.getCampaignReadiness(false),
+        ]);
+        if (!active) return;
+        setOverview(bRes);
+        setReadiness(rRes);
+      } catch (err: any) {
+        if (active) {
+          triggerToast(err?.message || 'Failed to load batch overview', 'error');
+        }
+      } finally {
+        if (active) {
+          setIsLoading(false);
+        }
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [triggerToast]);
+
   const handleDirectImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!e.target.files || e.target.files.length === 0) return;
     const file = e.target.files[0];
@@ -45,7 +90,8 @@ export const BatchDashboard: React.FC<BatchDashboardProps> = ({
         `Loaded ${res.total_customers_in_db} customer(s) across 6 weekday batches (${res.imported_count} newly imported).`,
         'success'
       );
-      loadData();
+      setIsLoading(true);
+      await loadData(true);
     } catch (err: any) {
       triggerToast(err?.message || 'Customer import failed', 'error');
     } finally {
@@ -67,26 +113,6 @@ export const BatchDashboard: React.FC<BatchDashboardProps> = ({
       setInspectLoading(false);
     }
   };
-
-  const loadData = async () => {
-    setIsLoading(true);
-    try {
-      const [bRes, rRes] = await Promise.all([
-        api.getBatchesOverview(),
-        api.getCampaignReadiness(false),
-      ]);
-      setOverview(bRes);
-      setReadiness(rRes);
-    } catch (err: any) {
-      triggerToast(err?.message || 'Failed to load batch overview', 'error');
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    loadData();
-  }, []);
 
   if (isLoading || !overview) {
     return (
@@ -165,7 +191,7 @@ export const BatchDashboard: React.FC<BatchDashboardProps> = ({
       )}
 
       {/* 6 Weekday Batch Cards Grid */}
-      <div className="grid grid-cols-1 gap-5 md:grid-cols-2 xl:grid-cols-3">
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2 xl:grid-cols-3">
         {overview.batches.map((card: BatchCard) => {
           const latest = card.latest_campaign;
           const sentDisplay = latest ? latest.submitted_count : 0;
@@ -175,16 +201,16 @@ export const BatchDashboard: React.FC<BatchDashboardProps> = ({
           return (
             <div
               key={card.batch_day}
-              className="flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-6 shadow-xs transition hover:shadow-md hover:border-blue-300 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-blue-800"
+              className="flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-4 sm:p-6 shadow-xs transition hover:shadow-md hover:border-blue-300 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-blue-800"
             >
               <div>
                 {/* Header */}
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-blue-600 dark:text-blue-400">
+                <div className="flex items-start justify-between gap-2 min-h-[54px]">
+                  <div className="min-w-0">
+                    <span className="block text-[11px] font-bold uppercase tracking-wider text-blue-600 dark:text-blue-400 truncate">
                       Batch {card.batch_number} &bull; {card.customer_range}
                     </span>
-                    <h2 className="mt-1 text-lg font-extrabold tracking-tight text-slate-900 dark:text-white">
+                    <h2 className="mt-1 text-base sm:text-lg font-extrabold tracking-tight text-slate-900 dark:text-white leading-snug">
                       {card.batch_day} &ndash; {card.total_customers} CUSTOMERS
                     </h2>
                   </div>
@@ -204,54 +230,67 @@ export const BatchDashboard: React.FC<BatchDashboardProps> = ({
                   )}
                 </div>
 
-                {/* Batch Composition Summary */}
-                <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-400">
-                  <div className="flex items-center gap-3">
-                    <span className="inline-flex items-center gap-1">
+                {/* Fixed-height aligned Batch Composition Summary */}
+                <div className="mt-4 flex flex-col justify-between min-h-[46px] gap-1.5 text-xs text-slate-600 dark:text-slate-400">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1 shrink-0 whitespace-nowrap">
                       <Users className="h-3.5 w-3.5 text-slate-400" />
                       <strong className="text-slate-900 dark:text-white">{card.valid_customers}</strong> Valid
                     </span>
+                    {card.total_customers > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => openBatchModal(card.batch_day)}
+                        className="inline-flex items-center gap-1 text-[11px] font-bold text-blue-600 hover:underline dark:text-blue-400 shrink-0 whitespace-nowrap"
+                      >
+                        <List className="h-3 w-3" />
+                        <span>View {card.total_customers} Data</span>
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-2 text-[11px] min-h-[18px]">
+                    {(card.duplicate_customers ?? 0) > 0 && (
+                      <span className="text-amber-600 dark:text-amber-400 font-medium whitespace-nowrap">
+                        {card.duplicate_customers} Duplicate Excluded
+                      </span>
+                    )}
                     {card.invalid_customers > 0 && (
-                      <span className="text-amber-600 dark:text-amber-400 font-medium">
-                        &bull; {card.invalid_customers} Invalid Phone
+                      <span className="text-rose-600 dark:text-rose-400 font-medium whitespace-nowrap">
+                        {card.invalid_customers} Invalid
                       </span>
                     )}
                     {card.opted_out_customers > 0 && (
-                      <span className="text-slate-500">
-                        &bull; {card.opted_out_customers} Opted Out
+                      <span className="text-slate-500 whitespace-nowrap">
+                        {card.opted_out_customers} Opted Out
                       </span>
                     )}
+                    {(card.duplicate_customers ?? 0) === 0 && card.invalid_customers === 0 && card.opted_out_customers === 0 && (
+                      <span className="text-emerald-600 dark:text-emerald-400 font-medium">All numbers unique &amp; valid</span>
+                    )}
                   </div>
-                  {card.total_customers > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => openBatchModal(card.batch_day)}
-                      className="inline-flex items-center gap-1 text-[11px] font-bold text-blue-600 hover:underline dark:text-blue-400"
-                    >
-                      <List className="h-3 w-3" />
-                      <span>View {card.total_customers} Data</span>
-                    </button>
-                  )}
                 </div>
 
-                {/* Live Loaded Data Preview on Card */}
+                {/* Live Loaded Data Preview on Card (Global # Index Ranges) */}
                 {card.sample_recipients && card.sample_recipients.length > 0 && (
                   <div className="mt-3 rounded-xl border border-slate-200/80 bg-slate-50/70 p-2.5 text-[11px] dark:border-slate-800 dark:bg-slate-800/40 space-y-1">
                     <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-slate-400">
                       <span>Loaded Batch Preview</span>
-                      <span>#{card.sample_recipients[0].batch_position}&ndash;#{card.total_customers}</span>
+                      <span>
+                        #{card.global_start ?? (card.batch_number - 1) * 150 + 1}&ndash;#{card.global_end ?? card.batch_number * 150}
+                      </span>
                     </div>
                     {card.sample_recipients.slice(0, 2).map((sr) => (
                       <div key={sr.batch_position} className="flex items-center justify-between gap-2 truncate">
                         <span className="truncate text-slate-700 dark:text-slate-200 font-medium">
-                          <span className="text-slate-400 font-mono">#{sr.batch_position}</span> {sr.customer_name}
+                          <span className="text-slate-400 font-mono">#{sr.global_position || sr.batch_position}</span> {sr.customer_name}
                         </span>
                         <span className="font-mono text-[10px] text-slate-500 shrink-0">{sr.normalized_phone}</span>
                       </div>
                     ))}
                     {card.last_customer_name && (
                       <div className="text-[10px] text-slate-400 truncate pt-0.5 border-t border-slate-200/60 dark:border-slate-700/60">
-                        Ends at #{card.total_customers}: <span className="font-semibold text-slate-600 dark:text-slate-300">{card.last_customer_name}</span>
+                        Ends at #{card.global_end ?? card.batch_number * 150}:{' '}
+                        <span className="font-semibold text-slate-600 dark:text-slate-300">{card.last_customer_name}</span>
                       </div>
                     )}
                   </div>
@@ -296,7 +335,7 @@ export const BatchDashboard: React.FC<BatchDashboardProps> = ({
                   </div>
                 ) : (
                   <p className="mt-3 text-[11px] text-slate-400">
-                    No campaign sent to {card.batch_day.toLowerCase()} batch yet.
+                    No campaign sent to {formatDayTitle(card.batch_day)} batch yet.
                   </p>
                 )}
               </div>
@@ -393,13 +432,24 @@ export const BatchDashboard: React.FC<BatchDashboardProps> = ({
                     })
                     .map((r) => (
                       <tr key={r.id}>
-                        <td className="px-3 py-2 font-mono text-slate-400">{r.batch_position}</td>
-                        <td className="px-3 py-2 font-semibold text-slate-900 dark:text-white">{r.customer_name}</td>
+                        <td className="px-3 py-2 font-mono text-slate-400">#{r.global_position || r.batch_position}</td>
+                        <td className="px-3 py-2 font-semibold text-slate-900 dark:text-white">
+                          <div>{r.customer_name}</div>
+                          {r.duplicate_reason && (
+                            <div className="text-[10px] font-normal text-amber-600 dark:text-amber-400">
+                              {r.duplicate_reason}
+                            </div>
+                          )}
+                        </td>
                         <td className="px-3 py-2 font-mono">{r.normalized_phone}</td>
                         <td className="px-3 py-2">
                           {r.validation_status === 'VALID' ? (
                             <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-bold text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">
                               <CheckCircle2 className="h-3 w-3" /> VALID
+                            </span>
+                          ) : r.validation_status === 'DUPLICATE' ? (
+                            <span className="inline-flex items-center rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-bold text-amber-700 dark:bg-amber-950 dark:text-amber-300">
+                              DUPLICATE
                             </span>
                           ) : (
                             <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 px-2 py-0.5 text-[10px] font-bold text-rose-700 dark:bg-rose-950 dark:text-rose-300">

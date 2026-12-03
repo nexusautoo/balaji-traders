@@ -60,14 +60,15 @@ def normalize_phone_number(phone: Any) -> str:
     Normalizes Indian phone numbers to E.164 digits without '+' using only the FIRST number.
     '+91 98765-43210'             -> '919876543210'
     '09876543210'                 -> '919876543210'
+    '0091 9876543210'             -> '919876543210'
     '9876543210'                  -> '919876543210'
     '9848071959, 9347883255'      -> '919848071959'
     '9100527801.0'                -> '919100527801'
     """
     first_raw = extract_first_phone(phone)
-    cleaned = re.sub(r"[^\d]", "", first_raw)
-    if cleaned.startswith("0") and len(cleaned) == 11:
-        cleaned = "91" + cleaned[1:]
+    cleaned = re.sub(r"[^\d]", "", first_raw).lstrip("0")
+    if cleaned.startswith("910") and len(cleaned) == 13:
+        cleaned = "91" + cleaned[3:]
     elif len(cleaned) == 10:
         cleaned = "91" + cleaned
     elif cleaned.startswith("91") and len(cleaned) == 12:
@@ -208,8 +209,8 @@ class MetaWhatsAppCloudProvider(BaseWhatsAppProvider):
                 return {
                     "success": False,
                     "media_id": None,
-                    "failure_reason": f"Media upload error: {e}",
-                    "raw_response": {"exception": str(e)},
+                    "failure_reason": f"Media upload error ({type(e).__name__})",
+                    "raw_response": {"exception_type": type(e).__name__},
                 }
 
     async def send_template_message(
@@ -263,34 +264,67 @@ class MetaWhatsAppCloudProvider(BaseWhatsAppProvider):
                             "raw_response": data
                         }
                     if resp.status_code in (429, 500, 502, 503, 504) and attempt < max_attempts - 1:
-                        await asyncio.sleep(1.5 * (attempt + 1))
+                        backoff = float(2 ** (attempt + 1))  # Exponential backoff: 2s, 4s
+                        retry_after_raw = resp.headers.get("Retry-After") if hasattr(resp, "headers") else None
+                        if retry_after_raw and str(retry_after_raw).isdigit():
+                            backoff = min(10.0, max(backoff, float(retry_after_raw)))
+                        await asyncio.sleep(backoff)
                         continue
-                    error_msg = data.get("error", {}).get("message", f"HTTP {resp.status_code}")
+                    error_obj = data.get("error", {}) if isinstance(data, dict) else {}
+                    error_msg = error_obj.get("message", f"HTTP {resp.status_code}")
+                    error_code = str(error_obj.get("code", resp.status_code))
                     return {
                         "success": False,
                         "message_id": None,
                         "status": "FAILED",
+                        "error_code": error_code,
                         "failure_reason": error_msg,
                         "raw_response": data
                     }
-                except (httpx.TimeoutException, httpx.ConnectError) as e:
+                except httpx.ConnectTimeout as e:
+                    # TCP connection timed out BEFORE request bytes were sent -> safe to retry with exponential backoff
                     if attempt < max_attempts - 1:
-                        await asyncio.sleep(1.5 * (attempt + 1))
+                        await asyncio.sleep(float(2 ** (attempt + 1)))
                         continue
                     return {
                         "success": False,
                         "message_id": None,
                         "status": "FAILED",
-                        "failure_reason": f"Temporary network error: {e}",
-                        "raw_response": {"exception": str(e)}
+                        "error_code": "CONNECT_TIMEOUT",
+                        "failure_reason": f"Connection timed out before sending request ({type(e).__name__})",
+                        "raw_response": {"exception_type": type(e).__name__}
+                    }
+                except httpx.TimeoutException as e:
+                    # NEVER auto-retry on HTTP read/write timeout after sending bytes:
+                    # Meta may have already queued the message; record unconfirmed failure safely.
+                    return {
+                        "success": False,
+                        "message_id": None,
+                        "status": "FAILED",
+                        "error_code": "TIMEOUT_UNCONFIRMED",
+                        "failure_reason": "Request timed out before Meta confirmation (auto-retry disabled to avoid double billing).",
+                        "raw_response": {"exception_type": type(e).__name__, "timeout_unconfirmed": True}
+                    }
+                except httpx.ConnectError as e:
+                    if attempt < max_attempts - 1:
+                        await asyncio.sleep(float(2 ** (attempt + 1)))
+                        continue
+                    return {
+                        "success": False,
+                        "message_id": None,
+                        "status": "FAILED",
+                        "error_code": "CONNECT_ERROR",
+                        "failure_reason": f"Network connect error ({type(e).__name__})",
+                        "raw_response": {"exception_type": type(e).__name__}
                     }
                 except Exception as e:
                     return {
                         "success": False,
                         "message_id": None,
                         "status": "FAILED",
-                        "failure_reason": str(e),
-                        "raw_response": {"exception": str(e)}
+                        "error_code": "PROVIDER_ERROR",
+                        "failure_reason": f"Provider dispatch error ({type(e).__name__})",
+                        "raw_response": {"exception_type": type(e).__name__}
                     }
             return {
                 "success": False,

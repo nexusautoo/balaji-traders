@@ -25,24 +25,69 @@ def get_current_week_key(reference: Optional[datetime.datetime] = None) -> str:
     return f"{iso_year}-W{iso_week:02d}"
 
 
+def compute_customer_validations(customers: List[Customer]) -> Dict[int, Dict[str, Any]]:
+    """
+    Validate all customers deterministically across ALL batches:
+    - Processes active batches MONDAY..SATURDAY in order BEFORE UNASSIGNED overflow rows,
+      so active weekday customers remain the primary record and duplicates later in the same
+      batch or in subsequent batches/overflow are cleanly flagged 'DUPLICATE'.
+    - Precedence: OPTED_OUT > INVALID_PHONE > DUPLICATE > VALID.
+    """
+    day_rank = {d: i for i, d in enumerate(BATCH_DAYS)}
+
+    def _sort_key(c: Customer):
+        r = day_rank.get(c.batch_day or "", len(BATCH_DAYS))
+        pos = c.batch_position if c.batch_position is not None else c.id
+        return (r, pos, c.id)
+
+    ordered = sorted(customers, key=_sort_key)
+    seen_phones: Dict[str, Customer] = {}
+    results: Dict[int, Dict[str, Any]] = {}
+
+    for cust in ordered:
+        norm_phone = normalize_phone_number(cust.mobile or cust.normalized_phone)
+        phone_valid = is_valid_phone(norm_phone)
+        opted_out = bool(cust.opt_out or not cust.whatsapp_opt_in)
+
+        if cust.batch_day in day_rank:
+            global_pos = day_rank[cust.batch_day] * BATCH_SIZE + (cust.batch_position or 1)
+        else:
+            global_pos = cust.batch_position or cust.id
+
+        dup_of = None
+        dup_reason = None
+        if opted_out:
+            v_status = "OPTED_OUT"
+        elif not phone_valid:
+            v_status = "INVALID_PHONE"
+        elif norm_phone in seen_phones:
+            dup_of = seen_phones[norm_phone]
+            v_status = "DUPLICATE"
+            dup_batch_pos = (
+                day_rank[dup_of.batch_day] * BATCH_SIZE + (dup_of.batch_position or 1)
+                if dup_of.batch_day in day_rank else (dup_of.batch_position or dup_of.id)
+            )
+            scope = "same batch" if dup_of.batch_day == cust.batch_day else (dup_of.batch_day or "UNASSIGNED").title()
+            dup_reason = f"Duplicate phone of #{dup_batch_pos} {dup_of.customer_name} ({scope})"
+        else:
+            seen_phones[norm_phone] = cust
+            v_status = "VALID"
+
+        results[cust.id] = {
+            "normalized_phone": norm_phone,
+            "is_phone_valid": phone_valid,
+            "is_eligible": v_status == "VALID",
+            "validation_status": v_status,
+            "global_position": global_pos,
+            "duplicate_of_id": dup_of.id if dup_of else None,
+            "duplicate_reason": dup_reason,
+        }
+
+    return results
+
+
 def get_customer_validation(cust: Customer) -> Dict[str, Any]:
-    norm_phone = normalize_phone_number(cust.mobile or cust.normalized_phone)
-    phone_valid = is_valid_phone(norm_phone)
-    opted_out = bool(cust.opt_out or not cust.whatsapp_opt_in)
-
-    if opted_out:
-        v_status = "OPTED_OUT"
-    elif not phone_valid:
-        v_status = "INVALID_PHONE"
-    else:
-        v_status = "VALID"
-
-    return {
-        "normalized_phone": norm_phone,
-        "is_phone_valid": phone_valid,
-        "is_eligible": phone_valid and not opted_out,
-        "validation_status": v_status,
-    }
+    return compute_customer_validations([cust])[cust.id]
 
 
 class BatchService:
@@ -50,10 +95,18 @@ class BatchService:
     def get_batches_overview(db: Session) -> Dict[str, Any]:
         current_week = get_current_week_key()
         customers = db.query(Customer).order_by(Customer.batch_position.asc(), Customer.id.asc()).all()
+        validations = compute_customer_validations(customers)
 
         grouped: Dict[str, List[Customer]] = {day: [] for day in BATCH_DAYS}
         unassigned_count = 0
+        total_duplicates = 0
+        total_invalid = 0
         for c in customers:
+            st = validations[c.id]["validation_status"]
+            if st == "DUPLICATE":
+                total_duplicates += 1
+            elif st == "INVALID_PHONE":
+                total_invalid += 1
             if c.batch_day in grouped:
                 grouped[c.batch_day].append(c)
             else:
@@ -76,12 +129,15 @@ class BatchService:
         for idx, day in enumerate(BATCH_DAYS):
             batch_list = grouped[day]
             valid_count = 0
+            duplicate_count = 0
             invalid_count = 0
             opted_out_count = 0
             for c in batch_list:
-                v = get_customer_validation(c)
+                v = validations[c.id]
                 if v["validation_status"] == "VALID":
                     valid_count += 1
+                elif v["validation_status"] == "DUPLICATE":
+                    duplicate_count += 1
                 elif v["validation_status"] == "OPTED_OUT":
                     opted_out_count += 1
                 else:
@@ -104,6 +160,8 @@ class BatchService:
                     "pending": 0,
                 }
                 for (st,) in msgs:
+                    if st == "SKIPPED":
+                        continue
                     if st in ("SUBMITTED", "SENT", "DELIVERED", "READ"):
                         counts["submitted"] += 1
                     if st in ("SENT", "DELIVERED", "READ"):
@@ -136,9 +194,10 @@ class BatchService:
 
             sample_recipients = []
             for pos, c in enumerate(batch_list[:3], start=1):
-                v = get_customer_validation(c)
+                v = validations[c.id]
                 sample_recipients.append({
                     "batch_position": c.batch_position or pos,
+                    "global_position": v["global_position"],
                     "customer_name": c.customer_name,
                     "normalized_phone": v["normalized_phone"],
                     "validation_status": v["validation_status"],
@@ -148,8 +207,11 @@ class BatchService:
                 "batch_day": day,
                 "batch_number": idx + 1,
                 "customer_range": f"Customers {start_num} to {end_num}",
+                "global_start": start_num,
+                "global_end": start_num + len(batch_list) - 1 if batch_list else end_num,
                 "total_customers": len(batch_list),
                 "valid_customers": valid_count,
+                "duplicate_customers": duplicate_count,
                 "invalid_customers": invalid_count,
                 "opted_out_customers": opted_out_count,
                 "first_customer_name": batch_list[0].customer_name if batch_list else None,
@@ -163,38 +225,54 @@ class BatchService:
             "current_week_key": current_week,
             "total_customers_in_db": len(customers),
             "unassigned_customers": unassigned_count,
+            "total_duplicate_customers": total_duplicates,
+            "total_invalid_customers": total_invalid,
             "batches": cards,
         }
 
     @staticmethod
     def get_batch_recipients(db: Session, batch_day: str) -> Dict[str, Any]:
         day = batch_day.strip().upper()
-        if day not in BATCH_DAYS:
-            raise ValueError(f"Invalid batch day '{batch_day}'. Must be one of {BATCH_DAYS}.")
+        if day not in BATCH_DAYS and day not in ("UNASSIGNED", "ISSUES"):
+            raise ValueError(f"Invalid batch day '{batch_day}'. Must be one of {BATCH_DAYS}, UNASSIGNED, or ISSUES.")
 
-        customers = (
-            db.query(Customer)
-            .filter(Customer.batch_day == day)
-            .order_by(Customer.batch_position.asc(), Customer.id.asc())
-            .all()
-        )
+        all_customers = db.query(Customer).order_by(Customer.batch_position.asc(), Customer.id.asc()).all()
+        validations = compute_customer_validations(all_customers)
+
+        if day == "UNASSIGNED":
+            customers = [c for c in all_customers if (c.batch_day or "UNASSIGNED") not in BATCH_DAYS]
+        elif day == "ISSUES":
+            day_rank = {d: i for i, d in enumerate(BATCH_DAYS)}
+            customers = sorted(
+                [
+                    c for c in all_customers
+                    if c.batch_day in BATCH_DAYS
+                    and validations[c.id]["validation_status"] != "VALID"
+                ],
+                key=lambda c: (day_rank.get(c.batch_day or "", len(BATCH_DAYS)), c.batch_position or c.id, c.id),
+            )
+        else:
+            customers = [c for c in all_customers if c.batch_day == day]
 
         current_week = get_current_week_key()
         this_week_campaigns = db.query(Campaign).filter(
             Campaign.batch_day == day,
             Campaign.week_key == current_week,
             Campaign.status != "CANCELLED"
-        ).order_by(Campaign.created_at.desc()).all()
+        ).order_by(Campaign.created_at.desc()).all() if day in BATCH_DAYS else []
 
         valid_count = 0
+        duplicate_count = 0
         invalid_count = 0
         opted_out_count = 0
         recipients = []
 
         for pos, cust in enumerate(customers, start=1):
-            v = get_customer_validation(cust)
+            v = validations[cust.id]
             if v["validation_status"] == "VALID":
                 valid_count += 1
+            elif v["validation_status"] == "DUPLICATE":
+                duplicate_count += 1
             elif v["validation_status"] == "OPTED_OUT":
                 opted_out_count += 1
             else:
@@ -202,7 +280,9 @@ class BatchService:
 
             recipients.append({
                 "id": cust.id,
+                "batch_day": cust.batch_day or "UNASSIGNED",
                 "batch_position": cust.batch_position or pos,
+                "global_position": v["global_position"],
                 "customer_code": cust.customer_code,
                 "customer_name": cust.customer_name,
                 "original_mobile": extract_first_phone(cust.mobile) or str(cust.mobile or ""),
@@ -212,18 +292,96 @@ class BatchService:
                 "opt_out": bool(cust.opt_out),
                 "is_eligible": v["is_eligible"],
                 "validation_status": v["validation_status"],
+                "duplicate_reason": v["duplicate_reason"],
             })
 
         return {
             "batch_day": day,
             "total_customers": len(customers),
             "valid_customers": valid_count,
+            "duplicate_customers": duplicate_count,
             "invalid_customers": invalid_count,
             "opted_out_customers": opted_out_count,
             "sent_this_week": len(this_week_campaigns) > 0,
             "this_week_campaign_names": [c.name for c in this_week_campaigns],
             "recipients": recipients,
         }
+
+    @staticmethod
+    def swap_overflow_customer(
+        db: Session,
+        target_customer_id: int,
+        overflow_customer_id: int,
+        actor: Optional[User] = None,
+    ) -> Dict[str, Any]:
+        target = db.query(Customer).filter(Customer.id == target_customer_id).first()
+        overflow = db.query(Customer).filter(Customer.id == overflow_customer_id).first()
+        if not target or not overflow:
+            raise ValueError("Customer record not found.")
+        if target.batch_day not in BATCH_DAYS:
+            raise ValueError("Target slot must belong to an active Monday–Saturday batch.")
+        if (overflow.batch_day or "UNASSIGNED") in BATCH_DAYS:
+            raise ValueError("Selected replacement customer must be in the Overflow / Unassigned list.")
+
+        old_day = target.batch_day
+        old_pos = target.batch_position
+        target.batch_day = "UNASSIGNED"
+        target.batch_position = target.id
+        overflow.batch_day = old_day
+        overflow.batch_position = old_pos
+
+        if actor:
+            db.add(AuditLog(
+                user_id=actor.id,
+                user_name=actor.full_name,
+                action="SWAP_OVERFLOW_CUSTOMER",
+                entity_type="Customer",
+                entity_id=str(overflow.id),
+                details={
+                    "batch_day": old_day,
+                    "batch_position": old_pos,
+                    "activated_id": overflow.id,
+                    "moved_to_overflow_id": target.id,
+                },
+            ))
+        db.commit()
+        return {
+            "success": True,
+            "message": f"Moved '{overflow.customer_name}' into {old_day.title()} #{old_pos} and preserved '{target.customer_name}' in Overflow.",
+        }
+
+    @staticmethod
+    def update_customer_contact(
+        db: Session,
+        customer_id: int,
+        mobile: Optional[str] = None,
+        opt_out: Optional[bool] = None,
+        actor: Optional[User] = None,
+    ) -> Dict[str, Any]:
+        cust = db.query(Customer).filter(Customer.id == customer_id).first()
+        if not cust:
+            raise ValueError("Customer not found.")
+        if mobile is not None:
+            first_raw = extract_first_phone(mobile) or mobile.strip()
+            if not first_raw:
+                raise ValueError("Mobile number cannot be empty.")
+            norm = normalize_phone_number(first_raw)
+            cust.mobile = first_raw
+            cust.normalized_phone = norm
+        if opt_out is not None:
+            cust.opt_out = bool(opt_out)
+            cust.whatsapp_opt_in = not bool(opt_out)
+        if actor:
+            db.add(AuditLog(
+                user_id=actor.id,
+                user_name=actor.full_name,
+                action="UPDATE_CUSTOMER_CONTACT",
+                entity_type="Customer",
+                entity_id=str(cust.id),
+                details={"updated_mobile": mobile is not None, "opt_out": opt_out},
+            ))
+        db.commit()
+        return {"success": True, "message": f"Updated contact details for '{cust.customer_name}'."}
 
     @staticmethod
     def import_customers_file(

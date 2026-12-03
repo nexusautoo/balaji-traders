@@ -49,6 +49,9 @@ def ensure_schema_migrations(target_engine=None):
     existing_tables = set(inspector.get_table_names())
 
     alter_specs = {
+        "users": [
+            ("token_version", "INTEGER DEFAULT 1"),
+        ],
         "customers": [
             ("batch_day", "VARCHAR(20)"),
             ("batch_position", "INTEGER"),
@@ -65,17 +68,22 @@ def ensure_schema_migrations(target_engine=None):
             ("image_mime_type", "VARCHAR(100)"),
             ("meta_media_id", "VARCHAR(100)"),
             ("week_key", "VARCHAR(20)"),
+            ("idempotency_key", "VARCHAR(64)"),
+            ("excluded_count", "INTEGER DEFAULT 0"),
             ("submitted_count", "INTEGER DEFAULT 0"),
             ("read_count", "INTEGER DEFAULT 0"),
             ("pending_count", "INTEGER DEFAULT 0"),
             ("error_summary", "TEXT"),
             ("started_at", "TIMESTAMP"),
+            ("worker_heartbeat_at", "TIMESTAMP"),
             ("completed_at", "TIMESTAMP"),
         ],
         "whatsapp_messages": [
             ("batch_day", "VARCHAR(20)"),
             ("meta_media_id", "VARCHAR(100)"),
+            ("error_code", "VARCHAR(50)"),
             ("api_response_raw", "TEXT"),
+            ("last_retry_at", "TIMESTAMP"),
             ("read_at", "TIMESTAMP"),
         ],
     }
@@ -88,6 +96,21 @@ def ensure_schema_migrations(target_engine=None):
             for col_name, col_type in columns:
                 if col_name not in existing_cols:
                     conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_type}"))
+
+        if "campaigns" in existing_tables:
+            try:
+                conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_campaigns_idempotency_key ON campaigns(idempotency_key)"))
+            except Exception:
+                pass
+
+        if "whatsapp_messages" in existing_tables:
+            try:
+                conn.execute(text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_campaign_phone_active "
+                    "ON whatsapp_messages(campaign_id, phone_number) WHERE status != 'SKIPPED'"
+                ))
+            except Exception:
+                pass
 
         # On PostgreSQL, make campaigns.template_id nullable if legacy schema had NOT NULL
         if eng.dialect.name == "postgresql" and "campaigns" in existing_tables:

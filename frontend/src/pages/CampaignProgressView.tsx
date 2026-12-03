@@ -1,9 +1,10 @@
-import React, { useEffect, useState } from 'react';
-import { api, resolveApiUrl } from '../services/api';
-import { useAuth } from '../contexts/AuthContext';
+import React, { useCallback, useEffect, useState } from 'react';
+import { api } from '../services/api';
+import { useAuth } from '../contexts/useAuth';
+import { AuthImage } from '../components/AuthImage';
 import { CampaignProgressDetail, CampaignReadiness } from '../types';
 import {
-  ArrowLeft, RefreshCw, RotateCcw, CheckCircle2, CheckCheck,
+  ArrowLeft, RefreshCw, RotateCcw, CheckCheck,
   XCircle, Clock, Send, Search, Radio, AlertTriangle
 } from 'lucide-react';
 
@@ -28,7 +29,7 @@ export const CampaignProgressView: React.FC<CampaignProgressViewProps> = ({
   const [isRetrying, setIsRetrying] = useState(false);
   const [isSimulating, setIsSimulating] = useState(false);
 
-  const loadProgress = async () => {
+  const loadProgress = useCallback(async () => {
     try {
       const [pRes, rRes] = await Promise.all([
         api.getCampaignProgress(campaignId, statusFilter || undefined, search || undefined),
@@ -41,20 +42,42 @@ export const CampaignProgressView: React.FC<CampaignProgressViewProps> = ({
     } finally {
       setIsLoading(false);
     }
-  };
+  }, [campaignId, statusFilter, search, triggerToast]);
 
   useEffect(() => {
-    loadProgress();
-  }, [campaignId, statusFilter, search]);
+    let active = true;
+    (async () => {
+      try {
+        const [pRes, rRes] = await Promise.all([
+          api.getCampaignProgress(campaignId, statusFilter || undefined, search || undefined),
+          api.getCampaignReadiness(false),
+        ]);
+        if (!active) return;
+        setDetail(pRes);
+        setReadiness(rRes);
+      } catch (err: any) {
+        if (active) {
+          triggerToast(err?.message || 'Failed to load campaign progress', 'error');
+        }
+      } finally {
+        if (active) setIsLoading(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [campaignId, statusFilter, search, triggerToast]);
 
   // Auto-poll every 1.5s while sending or queued
   useEffect(() => {
     if (!detail) return;
     if (detail.campaign.status === 'QUEUED' || detail.campaign.status === 'SENDING') {
-      const timer = setInterval(loadProgress, 1500);
+      const timer = setInterval(() => {
+        void loadProgress();
+      }, 1500);
       return () => clearInterval(timer);
     }
-  }, [detail?.campaign.status, campaignId, statusFilter, search]);
+  }, [detail, loadProgress]);
 
   const handleRetryFailed = async () => {
     setIsRetrying(true);
@@ -73,11 +96,12 @@ export const CampaignProgressView: React.FC<CampaignProgressViewProps> = ({
     setIsSimulating(true);
     try {
       const res = await api.simulateMockWebhooks(campaignId);
+      const failNote = res.simulated_failed > 0 ? `, ${res.simulated_failed} transient failed` : '';
       triggerToast(
-        `Simulated delivery webhook: ${res.updated_delivered} delivered, ${res.updated_read} read.`,
+        `Simulated delivery webhook: ${res.updated_delivered} delivered, ${res.updated_read} read${failNote}.`,
         'success'
       );
-      loadProgress();
+      void loadProgress();
     } catch (err: any) {
       triggerToast(err?.message || 'Failed to simulate webhooks', 'error');
     } finally {
@@ -109,14 +133,14 @@ export const CampaignProgressView: React.FC<CampaignProgressViewProps> = ({
         </button>
 
         <div className="flex flex-wrap items-center gap-2">
-          {isSuperAdmin && isMock && c.submitted_count > c.read_count && (
+          {isSuperAdmin && isMock && c.pending_count === 0 && c.submitted_count > c.read_count && (
             <button
               onClick={handleSimulateWebhooks}
               disabled={isSimulating}
               className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-bold text-indigo-700 hover:bg-indigo-100 dark:border-indigo-900 dark:bg-indigo-950/60 dark:text-indigo-300 disabled:opacity-50"
             >
               <Radio className="h-3.5 w-3.5" />
-              <span>{isSimulating ? 'Simulating...' : 'Simulate Delivery Webhooks (Mock)'}</span>
+              <span>{isSimulating ? 'Simulating...' : 'Simulate Delivery Webhooks (Sandbox)'}</span>
             </button>
           )}
 
@@ -142,7 +166,7 @@ export const CampaignProgressView: React.FC<CampaignProgressViewProps> = ({
       </div>
 
       {/* Campaign Header + Progress Bar */}
-      <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-slate-900 space-y-5">
+      <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-6 shadow-xs dark:border-slate-800 dark:bg-slate-900 space-y-5">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
@@ -170,8 +194,8 @@ export const CampaignProgressView: React.FC<CampaignProgressViewProps> = ({
           </div>
 
           {c.image_preview_url && (
-            <img
-              src={resolveApiUrl(c.image_preview_url)}
+            <AuthImage
+              src={c.image_preview_url}
               alt={c.image_filename || 'Campaign attachment'}
               className="h-20 w-20 rounded-xl object-cover border border-slate-200 dark:border-slate-700"
             />
@@ -233,27 +257,27 @@ export const CampaignProgressView: React.FC<CampaignProgressViewProps> = ({
       </div>
 
       {/* Recipient Report Table */}
-      <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-slate-900 space-y-4">
+      <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-6 shadow-xs dark:border-slate-800 dark:bg-slate-900 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h3 className="text-sm font-bold text-slate-900 dark:text-white">
             Individual Recipient Delivery Report ({detail.recipients.length})
           </h3>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="relative">
+          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+            <div className="relative w-full sm:w-auto">
               <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
               <input
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder="Search customer or phone..."
-                className="rounded-lg border border-slate-300 bg-white py-1.5 pl-8 pr-3 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+                className="w-full sm:w-48 rounded-lg border border-slate-300 bg-white py-1.5 pl-8 pr-3 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
               />
             </div>
             <select
               value={statusFilter}
               onChange={(e) => setStatusFilter(e.target.value)}
-              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+              className="w-full sm:w-auto rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
             >
               <option value="">All Statuses</option>
               <option value="SUBMITTED">Submitted</option>
@@ -316,6 +340,7 @@ export const CampaignProgressView: React.FC<CampaignProgressViewProps> = ({
                     {r.whatsapp_message_id || '-'}
                   </td>
                   <td className="px-4 py-2.5 text-rose-600 dark:text-rose-400 text-[11px]">
+                    {r.error_code && <span className="font-mono font-bold mr-1">[{r.error_code}]</span>}
                     {r.failure_reason || '-'}
                   </td>
                   <td className="px-4 py-2.5 font-mono">{r.retry_count}</td>

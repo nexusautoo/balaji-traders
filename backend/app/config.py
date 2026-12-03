@@ -14,7 +14,7 @@ class Settings(BaseSettings):
     ADMIN_DEFAULT_PASSWORD: str = "AdminPassword@2026"
     OWNER_DEFAULT_PASSWORD: str = "BalajiOwner@2026"
     ALGORITHM: str = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 7  # 7 days
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 480  # 8-hour short-lived session token
 
     # Database
     DATABASE_URL: str = "sqlite:///./balaji_traders.db"
@@ -27,8 +27,10 @@ class Settings(BaseSettings):
             return "postgresql://" + value[len("postgres://"):]
         return value
 
-    # CORS — add production domain(s) in .env via JSON array e.g. '["https://app.balajitraders.com"]'
+    # CORS — strict production origin + localhost only in development
+    PRODUCTION_CORS_ORIGIN: str = "https://balaji-traders-one.vercel.app"
     BACKEND_CORS_ORIGINS: List[str] = [
+        "https://balaji-traders-one.vercel.app",
         "http://localhost:5173",
         "http://localhost:3000",
         "http://127.0.0.1:5173",

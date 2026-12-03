@@ -39,7 +39,9 @@ class AdminResetOwnerPasswordRequest(BaseModel):
 # --- BATCH & CUSTOMER SCHEMAS ---
 class BatchRecipientItem(BaseModel):
     id: int
+    batch_day: Optional[str] = None
     batch_position: int
+    global_position: int = 0
     customer_code: str
     customer_name: str
     original_mobile: str
@@ -48,7 +50,18 @@ class BatchRecipientItem(BaseModel):
     whatsapp_opt_in: bool
     opt_out: bool
     is_eligible: bool
-    validation_status: str  # VALID, INVALID_PHONE, OPTED_OUT
+    validation_status: str  # VALID, DUPLICATE, INVALID_PHONE, OPTED_OUT
+    duplicate_reason: Optional[str] = None
+
+
+class SwapOverflowRequest(BaseModel):
+    target_customer_id: int
+    overflow_customer_id: int
+
+
+class UpdateCustomerContactRequest(BaseModel):
+    mobile: Optional[str] = None
+    opt_out: Optional[bool] = None
 
 
 class BatchLatestCampaignSummary(BaseModel):
@@ -70,6 +83,7 @@ class BatchLatestCampaignSummary(BaseModel):
 
 class BatchCardSampleRecipient(BaseModel):
     batch_position: int
+    global_position: int = 0
     customer_name: str
     normalized_phone: str
     validation_status: str
@@ -79,8 +93,11 @@ class BatchCardResponse(BaseModel):
     batch_day: str
     batch_number: int
     customer_range: str
+    global_start: int = 1
+    global_end: int = 150
     total_customers: int
     valid_customers: int
+    duplicate_customers: int = 0
     invalid_customers: int
     opted_out_customers: int
     first_customer_name: Optional[str] = None
@@ -94,6 +111,7 @@ class BatchRecipientsResponse(BaseModel):
     batch_day: str
     total_customers: int
     valid_customers: int
+    duplicate_customers: int = 0
     invalid_customers: int
     opted_out_customers: int
     sent_this_week: bool
@@ -116,6 +134,7 @@ class ManualCampaignSendRequest(BaseModel):
     message_text: str = Field(..., min_length=1, max_length=1024)
     media_id: Optional[int] = None
     confirm_duplicate_week: bool = False
+    idempotency_key: Optional[str] = Field(None, max_length=64)
 
 
 class CampaignRecipientReportItem(BaseModel):
@@ -126,8 +145,10 @@ class CampaignRecipientReportItem(BaseModel):
     phone_number: str
     status: str  # QUEUED, SENDING, SUBMITTED, SENT, DELIVERED, READ, FAILED, SKIPPED
     whatsapp_message_id: Optional[str] = None
+    error_code: Optional[str] = None
     failure_reason: Optional[str] = None
     retry_count: int
+    last_retry_at: Optional[datetime] = None
     sent_at: Optional[datetime] = None
     delivered_at: Optional[datetime] = None
     read_at: Optional[datetime] = None
@@ -145,6 +166,7 @@ class CampaignSummaryResponse(BaseModel):
     image_preview_url: Optional[str] = None
     week_key: Optional[str] = None
     target_count: int
+    excluded_count: int = 0
     submitted_count: int
     sent_count: int
     delivered_count: int
@@ -153,6 +175,7 @@ class CampaignSummaryResponse(BaseModel):
     pending_count: int
     progress_percent: float
     status: str
+    already_existed: bool = False
     error_summary: Optional[str] = None
     creator_name: Optional[str] = None
     started_at: Optional[datetime] = None

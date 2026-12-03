@@ -1,6 +1,8 @@
 import asyncio
 import datetime
+import time
 from typing import Dict, Any, List, Optional
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from app.models.models import (
@@ -11,7 +13,7 @@ from app.integrations.whatsapp_provider import (
     get_whatsapp_provider, dispatch_provider_batch, is_valid_phone, sanitize_template_param
 )
 from app.runtime_config import check_whatsapp_readiness, get_effective_whatsapp_config
-from app.services.batch_service import get_current_week_key
+from app.services.batch_service import compute_customer_validations, get_current_week_key
 
 
 class DuplicateWeekConfirmationError(Exception):
@@ -28,6 +30,11 @@ class DuplicateWeekConfirmationError(Exception):
 class CampaignReadinessError(Exception):
     def __init__(self, message: str, blockers: List[str]):
         self.blockers = blockers
+        super().__init__(message)
+
+
+class ConcurrentCampaignError(Exception):
+    def __init__(self, message: str):
         super().__init__(message)
 
 
@@ -50,6 +57,9 @@ def recompute_campaign_counts(db: Session, campaign: Campaign) -> Campaign:
     skipped = 0
 
     for (st,) in rows:
+        if st == "SKIPPED":
+            skipped += 1
+            continue
         if st in ("SUBMITTED", "SENT", "DELIVERED", "READ"):
             submitted += 1
         if st in ("SENT", "DELIVERED", "READ"):
@@ -62,10 +72,10 @@ def recompute_campaign_counts(db: Session, campaign: Campaign) -> Campaign:
             failed += 1
         if st in ("QUEUED", "SENDING"):
             pending += 1
-        if st == "SKIPPED":
-            skipped += 1
 
-    campaign.target_count = total if total > 0 else campaign.target_count
+    active_total = submitted + failed + pending
+    campaign.target_count = active_total
+    campaign.excluded_count = skipped
     campaign.submitted_count = submitted
     campaign.sent_count = sent
     campaign.delivered_count = delivered
@@ -73,10 +83,10 @@ def recompute_campaign_counts(db: Session, campaign: Campaign) -> Campaign:
     campaign.failed_count = failed
     campaign.pending_count = pending
 
-    if total > 0 and pending == 0 and campaign.status in ("QUEUED", "SENDING"):
+    if total > 0 and pending == 0 and campaign.status != "CANCELLED":
         if submitted == 0 and failed > 0:
             campaign.status = "FAILED"
-        elif failed > 0 or skipped > 0:
+        elif failed > 0:
             campaign.status = "PARTIAL"
         else:
             campaign.status = "COMPLETED"
@@ -86,7 +96,7 @@ def recompute_campaign_counts(db: Session, campaign: Campaign) -> Campaign:
     return campaign
 
 
-def serialize_campaign_summary(db: Session, c: Campaign) -> Dict[str, Any]:
+def serialize_campaign_summary(db: Session, c: Campaign, already_existed: bool = False) -> Dict[str, Any]:
     recompute_campaign_counts(db, c)
     total = c.target_count or 0
     processed = max(0, total - (c.pending_count or 0))
@@ -103,6 +113,7 @@ def serialize_campaign_summary(db: Session, c: Campaign) -> Dict[str, Any]:
         "image_preview_url": f"/api/campaigns/media/{c.media_id}" if c.media_id else None,
         "week_key": c.week_key,
         "target_count": total,
+        "excluded_count": c.excluded_count or 0,
         "submitted_count": c.submitted_count or 0,
         "sent_count": c.sent_count or 0,
         "delivered_count": c.delivered_count or 0,
@@ -111,12 +122,24 @@ def serialize_campaign_summary(db: Session, c: Campaign) -> Dict[str, Any]:
         "pending_count": c.pending_count or 0,
         "progress_percent": progress_pct,
         "status": c.status,
+        "already_existed": already_existed,
         "error_summary": c.error_summary,
         "creator_name": c.creator.full_name if c.creator else None,
         "started_at": c.started_at,
         "completed_at": c.completed_at,
         "created_at": c.created_at,
     }
+
+
+_CAMPAIGN_DISPATCH_LOCKS: Dict[int, asyncio.Lock] = {}
+
+
+def _get_campaign_lock(campaign_id: int) -> asyncio.Lock:
+    lock = _CAMPAIGN_DISPATCH_LOCKS.get(campaign_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _CAMPAIGN_DISPATCH_LOCKS[campaign_id] = lock
+    return lock
 
 
 class CampaignService:
@@ -129,14 +152,55 @@ class CampaignService:
         media_id: Optional[int] = None,
         campaign_name: Optional[str] = None,
         confirm_duplicate_week: bool = False,
-    ) -> Campaign:
+        idempotency_key: Optional[str] = None,
+    ) -> tuple[Campaign, bool]:
         day = batch_day.strip().upper()
         if day not in BATCH_DAYS:
             raise ValueError(f"Invalid day '{batch_day}'. Select Monday through Saturday.")
 
+        clean_key = (idempotency_key or "").strip()[:64] or None
+        if clean_key:
+            existing_camp = db.query(Campaign).filter(Campaign.idempotency_key == clean_key).first()
+            if existing_camp:
+                return existing_camp, True
+
+        # Prevent rapid double-click / concurrent in-flight campaigns for the same day
+        active_cutoff = datetime.datetime.utcnow() - datetime.timedelta(minutes=15)
+        in_flight = (
+            db.query(Campaign)
+            .filter(
+                Campaign.batch_day == day,
+                Campaign.status.in_(["QUEUED", "SENDING"]),
+                Campaign.created_at >= active_cutoff,
+            )
+            .first()
+        )
+        if in_flight:
+            raise ConcurrentCampaignError(
+                f"A campaign for {day.title()} ('{in_flight.name}') is already in progress."
+            )
+
         clean_msg = message_text.strip()
         if not clean_msg:
             raise ValueError("Promotional message cannot be empty.")
+
+        # Short-window duplicate blast guard even if idempotency_key was omitted
+        short_window = datetime.datetime.utcnow() - datetime.timedelta(seconds=30)
+        recent_same = (
+            db.query(Campaign)
+            .filter(
+                Campaign.batch_day == day,
+                Campaign.created_by_id == user.id,
+                Campaign.message_text == clean_msg,
+                Campaign.media_id == media_id,
+                Campaign.created_at >= short_window,
+            )
+            .first()
+        )
+        if recent_same:
+            raise ConcurrentCampaignError(
+                f"Identical campaign for {day.title()} was just submitted seconds ago. Please wait before re-sending."
+            )
 
         media_obj: Optional[CampaignMedia] = None
         if media_id is not None:
@@ -167,13 +231,12 @@ class CampaignService:
         if prior_this_week and not confirm_duplicate_week:
             raise DuplicateWeekConfirmationError(day, week_key, prior_this_week.name)
 
+        # Compute global cross-batch & within-batch duplicate validations across ALL customers
+        all_customers = db.query(Customer).order_by(Customer.batch_position.asc(), Customer.id.asc()).all()
+        validations = compute_customer_validations(all_customers)
+
         # Select ONLY the customers assigned to the selected weekday batch
-        recipients = (
-            db.query(Customer)
-            .filter(Customer.batch_day == day)
-            .order_by(Customer.batch_position.asc(), Customer.id.asc())
-            .all()
-        )
+        recipients = [c for c in all_customers if c.batch_day == day]
         if not recipients:
             raise ValueError(f"No customers found in the {day.title()} batch.")
 
@@ -200,6 +263,7 @@ class CampaignService:
             image_mime_type=media_obj.content_type if media_obj else None,
             meta_media_id=media_obj.meta_media_id if media_obj else None,
             week_key=week_key,
+            idempotency_key=clean_key,
             audience_type=f"BATCH_{day}",
             target_count=len(recipients),
             pending_count=0,
@@ -207,11 +271,12 @@ class CampaignService:
             created_by_id=user.id,
             approved_by_id=user.id,
             started_at=now,
+            worker_heartbeat_at=now,
         )
         db.add(campaign)
         db.flush()
 
-        # Deduplicate recipients within this campaign by customer_id AND normalized_phone
+        # Deduplicate recipients both across batches & within this campaign so NO phone is ever billed twice
         seen_customer_ids = set()
         seen_valid_phones = set()
 
@@ -220,18 +285,25 @@ class CampaignService:
                 continue
             seen_customer_ids.add(cust.id)
 
-            norm_phone = cust.normalized_phone
+            v = validations.get(cust.id)
+            norm_phone = v["normalized_phone"] if v else cust.normalized_phone
             preview_text = f"Hello {cust.customer_name},\n\n{clean_msg}\n\nRegards,\nBALAJI TRADERS"
 
-            if cust.opt_out or not cust.whatsapp_opt_in:
+            if v and v["validation_status"] == "OPTED_OUT":
                 msg_status = "SKIPPED"
-                failure_reason = "Customer opted out of WhatsApp promotional messages."
+                failure_reason = "Excluded: Customer opted out of WhatsApp promotional messages."
+            elif v and v["validation_status"] == "INVALID_PHONE":
+                msg_status = "SKIPPED"
+                failure_reason = f"Excluded: Invalid Indian mobile number ({cust.mobile})."
+            elif v and v["validation_status"] == "DUPLICATE":
+                msg_status = "SKIPPED"
+                failure_reason = f"Excluded: {v['duplicate_reason'] or 'Duplicate phone number'}."
             elif not is_valid_phone(norm_phone):
-                msg_status = "FAILED"
-                failure_reason = f"Invalid Indian mobile number: {cust.mobile}"
+                msg_status = "SKIPPED"
+                failure_reason = f"Excluded: Invalid Indian mobile number ({cust.mobile})."
             elif norm_phone in seen_valid_phones:
                 msg_status = "SKIPPED"
-                failure_reason = f"Duplicate phone number ({norm_phone}) already queued in this campaign."
+                failure_reason = f"Excluded: Duplicate phone number ({norm_phone}) already queued in this campaign."
             else:
                 seen_valid_phones.add(norm_phone)
                 msg_status = "QUEUED"
@@ -266,16 +338,30 @@ class CampaignService:
                 "week_key": week_key,
             },
         ))
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            if clean_key:
+                existing_camp = db.query(Campaign).filter(Campaign.idempotency_key == clean_key).first()
+                if existing_camp:
+                    return existing_camp, True
+            raise
         db.refresh(campaign)
-        return campaign
+        return campaign, False
 
     @staticmethod
     async def process_campaign_dispatch(campaign_id: int, session_factory) -> Dict[str, Any]:
         """
         Execute sending of all QUEUED messages in a campaign in controlled rate-limited batches.
-        Updates each recipient row individually and preserves exact Meta API responses.
+        Serialized per campaign_id via asyncio.Lock so overlapping tasks never double-send.
         """
+        lock = _get_campaign_lock(campaign_id)
+        async with lock:
+            return await CampaignService._run_campaign_dispatch(campaign_id, session_factory)
+
+    @staticmethod
+    async def _run_campaign_dispatch(campaign_id: int, session_factory) -> Dict[str, Any]:
         db: Session = session_factory()
         try:
             campaign = db.query(Campaign).filter(Campaign.id == campaign_id).first()
@@ -331,11 +417,12 @@ class CampaignService:
                     media_obj.meta_media_id = up_res["media_id"]
                     db.commit()
 
-            # Controlled batches of 20 with concurrency 5 and short pause to respect rate limits
-            chunk_size = 20
+            # Controlled batches of 10 with concurrency 5 (~5-10 msg/sec pacing in live Meta mode)
+            chunk_size = 10
             clean_msg_param = sanitize_template_param(campaign.message_text or "")
 
             for i in range(0, len(queued_msgs), chunk_size):
+                chunk_start = time.monotonic()
                 chunk = queued_msgs[i:i + chunk_size]
                 payloads = []
                 now = datetime.datetime.utcnow()
@@ -376,17 +463,25 @@ class CampaignService:
                         msg.status = res["status"]  # SUBMITTED (awaiting delivery webhook)
                         msg.whatsapp_message_id = res["message_id"]
                         msg.meta_media_id = campaign.meta_media_id
+                        msg.error_code = None
                         msg.failure_reason = None
                     else:
                         msg.status = "FAILED"
+                        msg.error_code = res.get("error_code")
                         msg.failure_reason = res.get("failure_reason", "WhatsApp API dispatch error")
 
+                campaign.worker_heartbeat_at = datetime.datetime.utcnow()
                 recompute_campaign_counts(db, campaign)
                 db.commit()
 
-                # Rate-limit pacing between chunks when in live Meta mode
-                if i + chunk_size < len(queued_msgs) and cfg["effective_provider"] == "meta":
-                    await asyncio.sleep(0.35)
+                # Rate-limit pacing: ensure <= 10 messages/sec in live Meta mode; light yield in mock mode
+                if i + chunk_size < len(queued_msgs):
+                    if cfg["effective_provider"] == "meta":
+                        elapsed = time.monotonic() - chunk_start
+                        if elapsed < 1.0:
+                            await asyncio.sleep(1.0 - elapsed)
+                    else:
+                        await asyncio.sleep(0.01)
 
             campaign.completed_at = datetime.datetime.utcnow()
             recompute_campaign_counts(db, campaign)
@@ -407,9 +502,9 @@ class CampaignService:
             camp = db.query(Campaign).filter(Campaign.id == campaign_id).first()
             if camp:
                 camp.status = "FAILED"
-                camp.error_summary = str(e)
+                camp.error_summary = f"Dispatch interrupted ({type(e).__name__})"
                 db.commit()
-            return {"success": False, "message": str(e)}
+            return {"success": False, "message": f"Dispatch interrupted ({type(e).__name__})"}
         finally:
             db.close()
 
@@ -417,7 +512,8 @@ class CampaignService:
     def queue_failed_retries(db: Session, campaign_id: int, user: User) -> Dict[str, Any]:
         """
         Re-queue ONLY eligible FAILED recipients in the campaign.
-        Never touches SUBMITTED, SENT, DELIVERED, READ, or SKIPPED recipients.
+        Never touches SUBMITTED, SENT, DELIVERED, READ, SKIPPED, or TIMEOUT_UNCONFIRMED recipients
+        (since Meta may have already accepted a timed-out HTTP request).
         """
         campaign = db.query(Campaign).filter(Campaign.id == campaign_id).first()
         if not campaign:
@@ -435,23 +531,37 @@ class CampaignService:
 
         eligible_requeued = 0
         ineligible_skipped = 0
+        unconfirmed_timeout_skipped = 0
 
+        now = datetime.datetime.utcnow()
         for msg in failed_msgs:
+            if msg.error_code == "TIMEOUT_UNCONFIRMED":
+                unconfirmed_timeout_skipped += 1
+                ineligible_skipped += 1
+                continue
             cust = msg.customer
             if not cust or cust.opt_out or not cust.whatsapp_opt_in or not is_valid_phone(msg.phone_number):
                 ineligible_skipped += 1
                 continue
             msg.status = "QUEUED"
             msg.retry_count = (msg.retry_count or 0) + 1
+            msg.last_retry_at = now
+            msg.error_code = None
             msg.failure_reason = None
             eligible_requeued += 1
 
         if eligible_requeued == 0:
+            reason = (
+                f"Skipped {unconfirmed_timeout_skipped} unconfirmed timeout message(s) because Meta may have already accepted them."
+                if unconfirmed_timeout_skipped > 0
+                else "No eligible failed messages to retry (invalid phone numbers or opted-out contacts cannot be retried)."
+            )
             return {
                 "success": False,
                 "requeued_count": 0,
                 "ineligible_skipped": ineligible_skipped,
-                "message": "No eligible failed messages to retry (invalid phone numbers or opted-out contacts cannot be retried).",
+                "unconfirmed_timeout_skipped": unconfirmed_timeout_skipped,
+                "message": reason,
             }
 
         campaign.status = "SENDING"
@@ -464,15 +574,25 @@ class CampaignService:
             action="RETRY_FAILED_CAMPAIGN",
             entity_type="Campaign",
             entity_id=str(campaign.id),
-            details={"requeued": eligible_requeued, "ineligible_skipped": ineligible_skipped},
+            details={
+                "requeued": eligible_requeued,
+                "ineligible_skipped": ineligible_skipped,
+                "unconfirmed_timeout_skipped": unconfirmed_timeout_skipped,
+            },
         ))
         db.commit()
 
+        extra = (
+            f" ({unconfirmed_timeout_skipped} unconfirmed timeout row(s) excluded to prevent double sends.)"
+            if unconfirmed_timeout_skipped > 0
+            else ""
+        )
         return {
             "success": True,
             "requeued_count": eligible_requeued,
             "ineligible_skipped": ineligible_skipped,
-            "message": f"Retrying {eligible_requeued} eligible failed message(s).",
+            "unconfirmed_timeout_skipped": unconfirmed_timeout_skipped,
+            "message": f"Retrying {eligible_requeued} eligible failed message(s).{extra}",
         }
 
     @staticmethod
@@ -497,12 +617,32 @@ class CampaignService:
         now = datetime.datetime.utcnow()
         updated_delivered = 0
         updated_read = 0
+        simulated_failed = 0
+
+        existing_failures = db.query(WhatsAppMessage).filter(
+            WhatsAppMessage.campaign_id == campaign_id,
+            WhatsAppMessage.status == "FAILED",
+        ).count()
+        eligible_for_sim_bounce = (existing_failures == 0 and len(msgs) >= 3)
 
         for idx, msg in enumerate(msgs):
             if msg.status in ("SUBMITTED", "SENT"):
-                msg.status = "DELIVERED"
-                msg.delivered_at = now
-                updated_delivered += 1
+                # Simulate up to 2 transient delivery bounces on initial sandbox pass so Retry Failed can be tested
+                if eligible_for_sim_bounce and msg.retry_count == 0 and simulated_failed < 2 and idx >= len(msgs) - 2:
+                    msg.status = "FAILED"
+                    msg.error_code = "131047"
+                    msg.failure_reason = "Simulated temporary delivery bounce — click Retry Eligible Failed to re-send"
+                    simulated_failed += 1
+                elif idx % 3 == 0:
+                    msg.status = "READ"
+                    msg.delivered_at = msg.delivered_at or now
+                    msg.read_at = now
+                    updated_delivered += 1
+                    updated_read += 1
+                else:
+                    msg.status = "DELIVERED"
+                    msg.delivered_at = now
+                    updated_delivered += 1
             elif msg.status == "DELIVERED" and idx % 2 == 0:
                 msg.status = "READ"
                 msg.read_at = now
@@ -515,4 +655,41 @@ class CampaignService:
             "success": True,
             "updated_delivered": updated_delivered,
             "updated_read": updated_read,
+            "simulated_failed": simulated_failed,
         }
+
+    @staticmethod
+    def recover_interrupted_campaigns(db: Session, session_factory) -> List[int]:
+        """
+        Resume any interrupted DB-backed campaign dispatch if the host restarted
+        while rows were still QUEUED or stuck in SENDING (without a wamid).
+        """
+        active_campaigns = (
+            db.query(Campaign)
+            .filter(Campaign.status.in_(["QUEUED", "SENDING"]))
+            .all()
+        )
+        resumed_ids = []
+        for camp in active_campaigns:
+            stuck = (
+                db.query(WhatsAppMessage)
+                .filter(
+                    WhatsAppMessage.campaign_id == camp.id,
+                    WhatsAppMessage.status == "SENDING",
+                    WhatsAppMessage.whatsapp_message_id.is_(None),
+                )
+                .all()
+            )
+            for m in stuck:
+                m.status = "QUEUED"
+            has_queued = (
+                db.query(WhatsAppMessage)
+                .filter(WhatsAppMessage.campaign_id == camp.id, WhatsAppMessage.status == "QUEUED")
+                .count()
+            )
+            if has_queued > 0:
+                resumed_ids.append(camp.id)
+            else:
+                recompute_campaign_counts(db, camp)
+        db.commit()
+        return resumed_ids

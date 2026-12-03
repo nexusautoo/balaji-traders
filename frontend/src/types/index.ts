@@ -1,6 +1,7 @@
 export type UserRole = 'SUPER_ADMIN' | 'BUSINESS_OWNER';
 
 export type BatchDay = 'MONDAY' | 'TUESDAY' | 'WEDNESDAY' | 'THURSDAY' | 'FRIDAY' | 'SATURDAY';
+export type BatchTabDay = BatchDay | 'UNASSIGNED' | 'ISSUES';
 
 export interface User {
   id: number;
@@ -32,17 +33,21 @@ export interface BatchLatestCampaignSummary {
 
 export interface BatchSampleRecipient {
   batch_position: number;
+  global_position?: number;
   customer_name: string;
   normalized_phone: string;
-  validation_status: 'VALID' | 'INVALID_PHONE' | 'OPTED_OUT';
+  validation_status: 'VALID' | 'DUPLICATE' | 'INVALID_PHONE' | 'OPTED_OUT';
 }
 
 export interface BatchCard {
   batch_day: BatchDay;
   batch_number: number;
   customer_range: string;
+  global_start?: number;
+  global_end?: number;
   total_customers: number;
   valid_customers: number;
+  duplicate_customers?: number;
   invalid_customers: number;
   opted_out_customers: number;
   first_customer_name?: string | null;
@@ -56,12 +61,16 @@ export interface BatchesOverviewResponse {
   current_week_key: string;
   total_customers_in_db: number;
   unassigned_customers: number;
+  total_duplicate_customers?: number;
+  total_invalid_customers?: number;
   batches: BatchCard[];
 }
 
 export interface BatchRecipientItem {
   id: number;
+  batch_day?: string;
   batch_position: number;
+  global_position?: number;
   customer_code: string;
   customer_name: string;
   original_mobile: string;
@@ -70,13 +79,15 @@ export interface BatchRecipientItem {
   whatsapp_opt_in: boolean;
   opt_out: boolean;
   is_eligible: boolean;
-  validation_status: 'VALID' | 'INVALID_PHONE' | 'OPTED_OUT';
+  validation_status: 'VALID' | 'DUPLICATE' | 'INVALID_PHONE' | 'OPTED_OUT';
+  duplicate_reason?: string | null;
 }
 
 export interface BatchRecipientsResponse {
-  batch_day: BatchDay;
+  batch_day: BatchTabDay;
   total_customers: number;
   valid_customers: number;
+  duplicate_customers?: number;
   invalid_customers: number;
   opted_out_customers: number;
   sent_this_week: boolean;
@@ -119,6 +130,7 @@ export interface CampaignSummary {
   image_preview_url?: string | null;
   week_key?: string;
   target_count: number;
+  excluded_count?: number;
   submitted_count: number;
   sent_count: number;
   delivered_count: number;
@@ -127,6 +139,7 @@ export interface CampaignSummary {
   pending_count: number;
   progress_percent: number;
   status: string;
+  already_existed?: boolean;
   error_summary?: string | null;
   creator_name?: string;
   started_at?: string;
@@ -142,8 +155,10 @@ export interface CampaignRecipientReportItem {
   phone_number: string;
   status: 'QUEUED' | 'SENDING' | 'SUBMITTED' | 'SENT' | 'DELIVERED' | 'READ' | 'FAILED' | 'SKIPPED';
   whatsapp_message_id?: string | null;
+  error_code?: string | null;
   failure_reason?: string | null;
   retry_count: number;
+  last_retry_at?: string | null;
   sent_at?: string | null;
   delivered_at?: string | null;
   read_at?: string | null;

@@ -65,82 +65,95 @@ async def process_whatsapp_webhook(
     touched_campaign_ids = set()
     now = datetime.datetime.utcnow()
 
-    entries = body.get("entry", [])
-    for entry in entries:
-        changes = entry.get("changes", [])
-        for change in changes:
-            value = change.get("value", {})
+    try:
+        entries = body.get("entry", []) if isinstance(body, dict) else []
+        for entry in entries:
+            changes = entry.get("changes", []) if isinstance(entry, dict) else []
+            for change in changes:
+                value = change.get("value", {}) if isinstance(change, dict) else {}
 
-            # 1. Handle delivery & read status callbacks
-            for st in value.get("statuses", []):
-                wamid = st.get("id")
-                status_str = st.get("status", "").upper()  # SENT, DELIVERED, READ, FAILED
+                # 1. Handle delivery & read status callbacks
+                for st in value.get("statuses", []) or []:
+                    if not isinstance(st, dict):
+                        continue
+                    wamid = st.get("id")
+                    status_str = str(st.get("status", "")).upper()  # SENT, DELIVERED, READ, FAILED
 
-                msg = None
-                if wamid:
-                    msg = db.query(WhatsAppMessage).filter(WhatsAppMessage.whatsapp_message_id == wamid).first()
-                    if not msg and status_str in ["SENT", "DELIVERED", "READ"]:
-                        rec_phone = normalize_phone_number(st.get("recipient_id", ""))
-                        if rec_phone:
-                            msg = (
-                                db.query(WhatsAppMessage)
-                                .filter(
-                                    WhatsAppMessage.phone_number == rec_phone,
-                                    WhatsAppMessage.error_code == "TIMEOUT_UNCONFIRMED",
-                                    WhatsAppMessage.whatsapp_message_id.is_(None),
+                    msg = None
+                    if wamid:
+                        msg = db.query(WhatsAppMessage).filter(WhatsAppMessage.whatsapp_message_id == wamid).first()
+                        if not msg and status_str in ["SENT", "DELIVERED", "READ"]:
+                            rec_phone = normalize_phone_number(st.get("recipient_id", ""))
+                            if rec_phone:
+                                msg = (
+                                    db.query(WhatsAppMessage)
+                                    .filter(
+                                        WhatsAppMessage.phone_number == rec_phone,
+                                        WhatsAppMessage.error_code == "TIMEOUT_UNCONFIRMED",
+                                        WhatsAppMessage.whatsapp_message_id.is_(None),
+                                    )
+                                    .order_by(WhatsAppMessage.id.desc())
+                                    .first()
                                 )
-                                .order_by(WhatsAppMessage.id.desc())
-                                .first()
-                            )
-                            if msg:
-                                msg.whatsapp_message_id = wamid
-                                msg.error_code = None
-                                msg.failure_reason = None
+                                if msg:
+                                    msg.whatsapp_message_id = wamid
+                                    msg.error_code = None
+                                    msg.failure_reason = None
 
-                if msg:
-                    if status_str in ["SENT", "DELIVERED", "READ"]:
-                        # Preserve forward progression: SUBMITTED -> SENT -> DELIVERED -> READ
-                        rank = {"QUEUED": 0, "SENDING": 1, "SUBMITTED": 2, "SENT": 3, "DELIVERED": 4, "READ": 5}
-                        if msg.status == "FAILED" and msg.whatsapp_message_id == wamid:
-                            msg.status = status_str
-                        elif rank.get(status_str, 0) >= rank.get(msg.status, 0):
-                            msg.status = status_str
-                        if status_str == "SENT" and not msg.sent_at:
-                            msg.sent_at = now
-                        if status_str == "DELIVERED" and not msg.delivered_at:
-                            msg.delivered_at = now
-                        if status_str == "READ":
-                            if not msg.delivered_at:
+                    if msg:
+                        if status_str in ["SENT", "DELIVERED", "READ"]:
+                            # Enforce strict status rank: QUEUED < SENDING < SUBMITTED < SENT < DELIVERED < READ
+                            rank = {"QUEUED": 0, "SENDING": 1, "SUBMITTED": 2, "SENT": 3, "DELIVERED": 4, "READ": 5}
+                            was_reconciled_timeout = (msg.status == "FAILED" and msg.error_code is None)
+                            if msg.status != "FAILED" or was_reconciled_timeout or status_str in ("DELIVERED", "READ"):
+                                if msg.status == "FAILED":
+                                    msg.status = status_str
+                                    msg.error_code = None
+                                    msg.failure_reason = None
+                                elif rank.get(status_str, 0) >= rank.get(msg.status, 0):
+                                    msg.status = status_str
+                            if status_str == "SENT" and not msg.sent_at:
+                                msg.sent_at = now
+                            if status_str == "DELIVERED" and not msg.delivered_at:
                                 msg.delivered_at = now
-                            if not msg.read_at:
-                                msg.read_at = now
-                    elif status_str == "FAILED" and msg.status not in ("DELIVERED", "READ"):
-                        msg.status = "FAILED"
-                        errors = st.get("errors", [])
-                        if errors and isinstance(errors[0], dict):
-                            code = str(errors[0].get("code") or "")
-                            title = errors[0].get("title") or "Delivery failure"
-                            detail_msg = (errors[0].get("error_data") or {}).get("details") or errors[0].get("message") or ""
-                            msg.error_code = code or None
-                            msg.failure_reason = f"[{code}] {title}: {detail_msg}".strip(": ") if detail_msg else f"[{code}] {title}".strip()
-                        else:
-                            msg.failure_reason = "Delivery failed"
-                    if msg.campaign_id:
-                        touched_campaign_ids.add(msg.campaign_id)
+                            if status_str == "READ":
+                                if not msg.delivered_at:
+                                    msg.delivered_at = now
+                                if not msg.read_at:
+                                    msg.read_at = now
+                        elif status_str == "FAILED" and msg.status not in ("DELIVERED", "READ"):
+                            msg.status = "FAILED"
+                            errors = st.get("errors", [])
+                            if errors and isinstance(errors[0], dict):
+                                code = str(errors[0].get("code") or "")
+                                title = errors[0].get("title") or "Delivery failure"
+                                detail_msg = (errors[0].get("error_data") or {}).get("details") or errors[0].get("message") or ""
+                                msg.error_code = code or None
+                                msg.failure_reason = f"[{code}] {title}: {detail_msg}".strip(": ") if detail_msg else f"[{code}] {title}".strip()
+                            else:
+                                msg.failure_reason = "Delivery failed"
+                        if msg.campaign_id:
+                            touched_campaign_ids.add(msg.campaign_id)
 
-            # 2. Handle customer opt-out replies ("STOP" / "UNSUBSCRIBE")
-            for incoming in value.get("messages", []):
-                from_phone = normalize_phone_number(incoming.get("from", ""))
-                text_body = (incoming.get("text", {}) or {}).get("body", "").strip().upper()
-                if from_phone and text_body in {"STOP", "UNSUBSCRIBE", "CANCEL", "OPTOUT"}:
-                    customers = db.query(Customer).filter(Customer.normalized_phone == from_phone).all()
-                    for cust in customers:
-                        cust.opt_out = True
+                # 2. Handle customer opt-out replies ("STOP" / "UNSUBSCRIBE")
+                for incoming in value.get("messages", []) or []:
+                    if not isinstance(incoming, dict):
+                        continue
+                    from_phone = normalize_phone_number(incoming.get("from", ""))
+                    text_body = (incoming.get("text", {}) or {}).get("body", "").strip().upper()
+                    if from_phone and text_body in {"STOP", "UNSUBSCRIBE", "CANCEL", "OPTOUT"}:
+                        customers = db.query(Customer).filter(Customer.normalized_phone == from_phone).all()
+                        for cust in customers:
+                            cust.opt_out = True
 
-    if touched_campaign_ids:
-        campaigns = db.query(Campaign).filter(Campaign.id.in_(touched_campaign_ids)).all()
-        for camp in campaigns:
-            recompute_campaign_counts(db, camp)
+        if touched_campaign_ids:
+            campaigns = db.query(Campaign).filter(Campaign.id.in_(touched_campaign_ids)).all()
+            for camp in campaigns:
+                recompute_campaign_counts(db, camp)
 
-    db.commit()
+        db.commit()
+    except Exception:
+        db.rollback()
+        return {"status": "accepted"}
+
     return {"status": "success"}

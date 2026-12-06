@@ -157,7 +157,7 @@ def test_manual_send_isolation_progress_webhooks_and_retry(client, owner_headers
         except StopIteration:
             pass
 
-    # Verify WhatsApp webhook updates a SUBMITTED message to DELIVERED and READ
+    # Verify WhatsApp webhook updates a SUBMITTED message to DELIVERED and READ, and out-of-order SENT never downgrades READ
     first_wamid = next(r["whatsapp_message_id"] for r in recipients if r["whatsapp_message_id"])
     wh_res = client.post(
         "/api/webhooks/whatsapp",
@@ -170,6 +170,7 @@ def test_manual_send_isolation_progress_webhooks_and_retry(client, owner_headers
                                 "statuses": [
                                     {"id": first_wamid, "status": "delivered"},
                                     {"id": first_wamid, "status": "read"},
+                                    {"id": first_wamid, "status": "sent"},
                                 ]
                             }
                         }
@@ -183,6 +184,8 @@ def test_manual_send_isolation_progress_webhooks_and_retry(client, owner_headers
     prog_after_wh = client.get(f"/api/campaigns/{camp_id}/progress", headers=owner_headers).json()
     assert prog_after_wh["campaign"]["delivered_count"] == 1
     assert prog_after_wh["campaign"]["read_count"] == 1
+    first_item = next(r for r in prog_after_wh["recipients"] if r["whatsapp_message_id"] == first_wamid)
+    assert first_item["status"] == "READ"
 
     # Simulate a temporary API failure on 1 valid recipient, then test Retry Eligible Failed ONLY retries that 1
     db_gen = app.dependency_overrides[get_db]()
@@ -271,7 +274,11 @@ def test_manual_send_isolation_progress_webhooks_and_retry(client, owner_headers
     assert len(hist_res.json()) >= 2
     ov_res = client.get("/api/batches", headers=owner_headers)
     assert ov_res.status_code == 200
-    assert ov_res.json()["batches"][0]["sent_this_week"] is True
+    ov_json = ov_res.json()
+    assert ov_json["batches"][0]["sent_this_week"] is True
+    assert ov_json["monthly_quota_limit"] == 3900
+    assert ov_json["monthly_sent_count"] >= 149
+    assert "read_count" in ov_json["batches"][0]["latest_campaign"]
 
 
 def test_meta_readiness_requires_approved_template_in_live_mode(client, admin_headers, owner_headers):
@@ -336,6 +343,27 @@ def test_meta_readiness_requires_approved_template_in_live_mode(client, admin_he
     r_after_sync = client.get("/api/campaigns/readiness?has_image=true", headers=owner_headers).json()
     assert r_after_sync["image_template_approved"] is True
     assert r_after_sync["can_send"] is True
+
+    # Ensure legacy mock templates (meta_tmpl_festival_v1, meta_tmpl_promo_v1) are deactivated & excluded from /api/templates
+    db_gen = app.dependency_overrides[get_db]()
+    db = next(db_gen)
+    try:
+        db.add(MessageTemplate(template_name="meta_tmpl_festival_v1", category="MARKETING", body_text="mock", approval_status="APPROVED", is_active=True))
+        db.add(MessageTemplate(template_name="meta_tmpl_promo_v1", category="MARKETING", body_text="mock", approval_status="APPROVED", is_active=True))
+        db.commit()
+    finally:
+        try:
+            next(db_gen)
+        except StopIteration:
+            pass
+
+    with patch("app.routers.settings.httpx.AsyncClient") as mock_http_cls:
+        mock_http_cls.return_value.__aenter__.return_value.get = AsyncMock(return_value=fake_resp)
+        sync_res_2 = client.post("/api/settings/sync-meta-templates", headers=admin_headers)
+    assert sync_res_2.status_code == 200
+    tmpl_names = [t["template_name"] for t in client.get("/api/templates", headers=admin_headers).json()]
+    assert "meta_tmpl_festival_v1" not in tmpl_names
+    assert "meta_tmpl_promo_v1" not in tmpl_names
 
     # Restore mock mode & placeholders cleanly
     client.put(
@@ -531,3 +559,53 @@ def test_timeout_unconfirmed_not_retried_and_reconciled_by_webhook_and_unique_co
     assert reconciled_item["status"] == "DELIVERED"
     assert reconciled_item["whatsapp_message_id"] == reconciled_wamid
     assert prog["campaign"]["failed_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_meta_provider_retries_max_2_on_429_and_not_on_400():
+    provider = MetaWhatsAppCloudProvider(api_token="tok", phone_number_id="123", app_secret="sec")
+
+    resp_429 = MagicMock()
+    resp_429.status_code = 429
+    resp_429.headers = {}
+    resp_429.json.return_value = {"error": {"message": "Rate limit hit", "code": 80007}}
+
+    resp_ok = MagicMock()
+    resp_ok.status_code = 200
+    resp_ok.headers = {}
+    resp_ok.json.return_value = {"messages": [{"id": "wamid.RETRY_OK"}]}
+
+    mock_client = AsyncMock()
+    mock_client.post.side_effect = [resp_429, resp_429, resp_ok]
+
+    with patch("app.integrations.whatsapp_provider.asyncio.sleep", new=AsyncMock()) as sleep_mock:
+        res = await provider.send_template_message(
+            recipient_phone="9876543210",
+            template_name="balaji_promo_text",
+            language_code="en",
+            components=[],
+            client=mock_client,
+        )
+    assert res["success"] is True
+    assert res["message_id"] == "wamid.RETRY_OK"
+    assert mock_client.post.call_count == 3  # 1 initial + 2 retries
+    assert sleep_mock.call_count == 2
+
+    # HTTP 400 must fail immediately without retries
+    resp_400 = MagicMock()
+    resp_400.status_code = 400
+    resp_400.headers = {}
+    resp_400.json.return_value = {"error": {"message": "Invalid parameter", "code": 100}}
+    mock_client.post.reset_mock()
+    mock_client.post.side_effect = [resp_400]
+
+    res_400 = await provider.send_template_message(
+        recipient_phone="9876543210",
+        template_name="balaji_promo_text",
+        language_code="en",
+        components=[],
+        client=mock_client,
+    )
+    assert res_400["success"] is False
+    assert res_400["status"] == "FAILED"
+    assert mock_client.post.call_count == 1

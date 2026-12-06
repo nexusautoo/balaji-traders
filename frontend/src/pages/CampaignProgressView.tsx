@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { api } from '../services/api';
+import { api, invalidateBatchCache } from '../services/api';
 import { useAuth } from '../contexts/useAuth';
 import { AuthImage } from '../components/AuthImage';
 import { CampaignProgressDetail, CampaignReadiness } from '../types';
@@ -37,6 +37,9 @@ export const CampaignProgressView: React.FC<CampaignProgressViewProps> = ({
       ]);
       setDetail(pRes);
       setReadiness(rRes);
+      if (pRes.campaign.pending_count === 0) {
+        invalidateBatchCache();
+      }
     } catch (err: any) {
       triggerToast(err?.message || 'Failed to load campaign progress', 'error');
     } finally {
@@ -69,22 +72,22 @@ export const CampaignProgressView: React.FC<CampaignProgressViewProps> = ({
   }, [campaignId, statusFilter, search, triggerToast]);
 
   // Auto-poll every 1.5s while sending or queued
+  const campaignStatus = detail?.campaign.status;
   useEffect(() => {
-    if (!detail) return;
-    if (detail.campaign.status === 'QUEUED' || detail.campaign.status === 'SENDING') {
+    if (campaignStatus === 'QUEUED' || campaignStatus === 'SENDING') {
       const timer = setInterval(() => {
         void loadProgress();
       }, 1500);
       return () => clearInterval(timer);
     }
-  }, [detail, loadProgress]);
+  }, [campaignStatus, loadProgress]);
 
   const handleRetryFailed = async () => {
     setIsRetrying(true);
     try {
       const res = await api.retryFailedCampaign(campaignId);
       triggerToast(res.message || 'Retrying failed recipients...', 'success');
-      loadProgress();
+      await loadProgress();
     } catch (err: any) {
       triggerToast(err?.message || 'No eligible failed messages to retry', 'error');
     } finally {

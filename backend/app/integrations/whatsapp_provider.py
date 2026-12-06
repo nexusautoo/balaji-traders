@@ -264,7 +264,7 @@ class MetaWhatsAppCloudProvider(BaseWhatsAppProvider):
                             "raw_response": data
                         }
                     if resp.status_code in (429, 500, 502, 503, 504) and attempt < max_attempts - 1:
-                        backoff = float(2 ** (attempt + 1))  # Exponential backoff: 2s, 4s
+                        backoff = float(2 ** attempt)  # Exponential backoff: 1s, 2s (max 2 retries)
                         retry_after_raw = resp.headers.get("Retry-After") if hasattr(resp, "headers") else None
                         if retry_after_raw and str(retry_after_raw).isdigit():
                             backoff = min(10.0, max(backoff, float(retry_after_raw)))
@@ -284,7 +284,7 @@ class MetaWhatsAppCloudProvider(BaseWhatsAppProvider):
                 except httpx.ConnectTimeout as e:
                     # TCP connection timed out BEFORE request bytes were sent -> safe to retry with exponential backoff
                     if attempt < max_attempts - 1:
-                        await asyncio.sleep(float(2 ** (attempt + 1)))
+                        await asyncio.sleep(float(2 ** attempt))
                         continue
                     return {
                         "success": False,
@@ -307,7 +307,7 @@ class MetaWhatsAppCloudProvider(BaseWhatsAppProvider):
                     }
                 except httpx.ConnectError as e:
                     if attempt < max_attempts - 1:
-                        await asyncio.sleep(float(2 ** (attempt + 1)))
+                        await asyncio.sleep(float(2 ** attempt))
                         continue
                     return {
                         "success": False,
@@ -355,10 +355,11 @@ class MetaWhatsAppCloudProvider(BaseWhatsAppProvider):
 async def dispatch_provider_batch(
     provider: BaseWhatsAppProvider,
     items: List[Dict[str, Any]],
-    concurrency: int = 5
+    concurrency: int = 15
 ) -> List[Dict[str, Any]]:
     """
-    Dispatch a batch of template payloads with bounded concurrency and HTTP connection reuse.
+    Dispatch a batch of template payloads in parallel chunks with bounded concurrency
+    and Promise.allSettled-equivalent exception isolation (return_exceptions=True).
     Each item requires: phone, template_name, language_code, components.
     """
     if not items:
@@ -379,8 +380,30 @@ async def dispatch_provider_batch(
 
     if is_meta:
         async with httpx.AsyncClient(timeout=15.0, limits=httpx.Limits(max_connections=concurrency + 5)) as client:
-            return await asyncio.gather(*[_send_with_sem(item, client) for item in items])
-    return await asyncio.gather(*[_send_with_sem(item, None) for item in items])
+            raw_results = await asyncio.gather(
+                *[_send_with_sem(item, client) for item in items],
+                return_exceptions=True,
+            )
+    else:
+        raw_results = await asyncio.gather(
+            *[_send_with_sem(item, None) for item in items],
+            return_exceptions=True,
+        )
+
+    normalized: List[Dict[str, Any]] = []
+    for res in raw_results:
+        if isinstance(res, Exception):
+            normalized.append({
+                "success": False,
+                "message_id": None,
+                "status": "FAILED",
+                "error_code": "PROVIDER_ERROR",
+                "failure_reason": f"Provider dispatch error ({type(res).__name__})",
+                "raw_response": {"exception_type": type(res).__name__},
+            })
+        else:
+            normalized.append(res)
+    return normalized
 
 
 def get_whatsapp_provider(db=None) -> BaseWhatsAppProvider:

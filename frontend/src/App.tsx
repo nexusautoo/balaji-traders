@@ -237,7 +237,11 @@ const MainApp: React.FC = () => {
         return isSuperAdmin ? (
           <SettingsView triggerToast={triggerToast} />
         ) : (
-          <OwnerAccountView />
+          <BatchDashboard
+            onSelectDayForCompose={handleSelectDayForCompose}
+            onViewCampaignProgress={handleOpenCampaignProgress}
+            triggerToast={triggerToast}
+          />
         );
       case 'account':
         return <OwnerAccountView />;

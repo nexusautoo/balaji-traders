@@ -59,6 +59,9 @@ export interface BatchCard {
 
 export interface BatchesOverviewResponse {
   current_week_key: string;
+  monthly_sent_count?: number;
+  monthly_quota_limit?: number;
+  monthly_billing_month?: string;
   total_customers_in_db: number;
   unassigned_customers: number;
   total_duplicate_customers?: number;

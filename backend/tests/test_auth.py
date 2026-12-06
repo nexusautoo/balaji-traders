@@ -151,3 +151,21 @@ def test_username_rate_limit_cannot_be_bypassed_by_ip_spoofing_and_security_head
 
     evil = client.get("/api/health", headers={"Origin": "https://evil.example.com"})
     assert evil.headers.get("access-control-allow-origin") is None
+
+
+def test_owner_rbac_blocked_403_on_all_admin_send_customer_template_endpoints(client, owner_headers):
+    for path in ["/api/templates", "/api/settings", "/api/settings/diagnostics"]:
+        res = client.get(path, headers=owner_headers)
+        assert res.status_code == 403, f"Expected 403 on GET {path}, got {res.status_code}"
+
+    for method, path, kwargs in [
+        ("post", "/api/campaigns/send", {"json": {"batch_day": "MONDAY", "message_text": "hi"}}),
+        ("post", "/api/batches/swap-unassigned", {"json": {"target_customer_id": 1, "overflow_customer_id": 901}}),
+        ("patch", "/api/batches/customers/1", {"json": {"mobile": "9876543210"}}),
+        ("put", "/api/templates/1", {"json": {"language": "en"}}),
+        ("put", "/api/settings", {"json": {"whatsapp_provider": "mock"}}),
+        ("post", "/api/settings/sync-meta-templates", {}),
+        ("post", "/api/settings/test-send", {"json": {"phone_number": "9876543210", "message_text": "hi"}}),
+    ]:
+        res = getattr(client, method)(path, headers=owner_headers, **kwargs)
+        assert res.status_code == 403, f"Expected 403 on {method.upper()} {path}, got {res.status_code}"

@@ -122,6 +122,10 @@ export const BatchDashboard: React.FC<BatchDashboardProps> = ({
     );
   }
 
+  const monthlySent = overview.monthly_sent_count ?? 0;
+  const monthlyQuota = overview.monthly_quota_limit ?? 3900;
+  const monthlyPct = Math.min(100, Math.round((monthlySent / monthlyQuota) * 100));
+
   return (
     <div className="space-y-6">
       {/* Top Status Bar */}
@@ -153,9 +157,34 @@ export const BatchDashboard: React.FC<BatchDashboardProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700">
-          <CalendarCheck2 className="h-4 w-4 text-blue-500" />
-          <span>Week: {overview.current_week_key}</span>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="min-w-[190px] rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 dark:border-slate-700 dark:bg-slate-800">
+            <div className="flex items-center justify-between gap-2 text-[11px] font-bold">
+              <span className="text-slate-700 dark:text-slate-200">
+                {monthlySent.toLocaleString('en-IN')} / {monthlyQuota.toLocaleString('en-IN')} sent this month
+              </span>
+              {overview.monthly_billing_month && (
+                <span className="text-[10px] font-medium text-slate-400">{overview.monthly_billing_month}</span>
+              )}
+            </div>
+            <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700">
+              <div
+                className={`h-full rounded-full transition-all ${
+                  monthlyPct >= 100
+                    ? 'bg-rose-500'
+                    : monthlyPct >= 85
+                    ? 'bg-amber-500'
+                    : 'bg-blue-600'
+                }`}
+                style={{ width: `${monthlyPct}%` }}
+              />
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 text-xs font-medium text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800 px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700">
+            <CalendarCheck2 className="h-4 w-4 text-blue-500" />
+            <span>Week: {overview.current_week_key}</span>
+          </div>
         </div>
       </div>
 
@@ -196,6 +225,7 @@ export const BatchDashboard: React.FC<BatchDashboardProps> = ({
           const latest = card.latest_campaign;
           const sentDisplay = latest ? latest.submitted_count : 0;
           const deliveredDisplay = latest ? latest.delivered_count : 0;
+          const readDisplay = latest ? (latest.read_count ?? 0) : 0;
           const failedDisplay = latest ? latest.failed_count : 0;
 
           return (
@@ -297,7 +327,7 @@ export const BatchDashboard: React.FC<BatchDashboardProps> = ({
                 )}
 
                 {/* Current / Latest Campaign Stats */}
-                <div className="mt-4 grid grid-cols-3 gap-2 rounded-xl bg-slate-50 p-3 border border-slate-100 dark:bg-slate-800/60 dark:border-slate-800">
+                <div className="mt-4 grid grid-cols-2 sm:grid-cols-4 gap-2 rounded-xl bg-slate-50 p-3 border border-slate-100 dark:bg-slate-800/60 dark:border-slate-800">
                   <div>
                     <span className="block text-[10px] font-semibold uppercase text-slate-400">
                       Submitted
@@ -312,6 +342,14 @@ export const BatchDashboard: React.FC<BatchDashboardProps> = ({
                     </span>
                     <span className="mt-0.5 block text-base font-bold text-emerald-600 dark:text-emerald-400">
                       {deliveredDisplay}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="block text-[10px] font-semibold uppercase text-slate-400">
+                      Read
+                    </span>
+                    <span className="mt-0.5 block text-base font-bold text-teal-600 dark:text-teal-400">
+                      {readDisplay}
                     </span>
                   </div>
                   <div>

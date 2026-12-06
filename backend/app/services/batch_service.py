@@ -6,6 +6,7 @@ import datetime
 from zoneinfo import ZoneInfo
 from typing import Dict, Any, List, Optional
 import pandas as pd
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -221,8 +222,25 @@ class BatchService:
                 "latest_campaign": latest_summary,
             })
 
+        tz = ZoneInfo(settings.TIMEZONE)
+        ist_now = datetime.datetime.now(tz)
+        month_start_ist = ist_now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        month_start_utc = month_start_ist.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+        monthly_sent_count = (
+            db.query(func.count(WhatsAppMessage.id))
+            .filter(
+                WhatsAppMessage.status.in_(["SUBMITTED", "SENT", "DELIVERED", "READ"]),
+                func.coalesce(WhatsAppMessage.sent_at, WhatsAppMessage.created_at) >= month_start_utc,
+            )
+            .scalar()
+            or 0
+        )
+
         return {
             "current_week_key": current_week,
+            "monthly_sent_count": int(monthly_sent_count),
+            "monthly_quota_limit": 3900,
+            "monthly_billing_month": ist_now.strftime("%b %Y"),
             "total_customers_in_db": len(customers),
             "unassigned_customers": unassigned_count,
             "total_duplicate_customers": total_duplicates,

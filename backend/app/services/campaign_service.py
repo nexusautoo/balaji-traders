@@ -1,6 +1,5 @@
 import asyncio
 import datetime
-import time
 from typing import Dict, Any, List, Optional
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
@@ -417,12 +416,11 @@ class CampaignService:
                     media_obj.meta_media_id = up_res["media_id"]
                     db.commit()
 
-            # Controlled batches of 10 with concurrency 5 (~5-10 msg/sec pacing in live Meta mode)
-            chunk_size = 10
+            # Controlled parallel chunks of 15 with 200ms pause between chunks
+            chunk_size = 15
             clean_msg_param = sanitize_template_param(campaign.message_text or "")
 
             for i in range(0, len(queued_msgs), chunk_size):
-                chunk_start = time.monotonic()
                 chunk = queued_msgs[i:i + chunk_size]
                 payloads = []
                 now = datetime.datetime.utcnow()
@@ -455,7 +453,7 @@ class CampaignService:
 
                 db.commit()
 
-                results = await dispatch_provider_batch(provider, payloads, concurrency=5)
+                results = await dispatch_provider_batch(provider, payloads, concurrency=15)
 
                 for msg, res in zip(chunk, results):
                     msg.api_response_raw = res.get("raw_response")
@@ -474,12 +472,10 @@ class CampaignService:
                 recompute_campaign_counts(db, campaign)
                 db.commit()
 
-                # Rate-limit pacing: ensure <= 10 messages/sec in live Meta mode; light yield in mock mode
+                # 200ms pause between parallel chunks in live Meta mode; brief yield in mock mode
                 if i + chunk_size < len(queued_msgs):
                     if cfg["effective_provider"] == "meta":
-                        elapsed = time.monotonic() - chunk_start
-                        if elapsed < 1.0:
-                            await asyncio.sleep(1.0 - elapsed)
+                        await asyncio.sleep(0.2)
                     else:
                         await asyncio.sleep(0.01)
 

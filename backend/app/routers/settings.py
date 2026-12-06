@@ -228,34 +228,57 @@ async def sync_meta_templates(
     by_name = {item.get("name"): item for item in all_remote if item.get("name")}
     synced = []
 
-    # Ensure configured promo template names exist locally if present in Meta
-    for tmpl_name, expected_header in (
-        (cfg["text_template_name"], "NONE"),
-        (cfg["image_template_name"], "IMAGE"),
-    ):
-        remote = by_name.get(tmpl_name)
-        if remote and not db.query(MessageTemplate).filter(MessageTemplate.template_name == tmpl_name).first():
-            db.add(MessageTemplate(
-                template_name=tmpl_name,
+    # Never keep legacy seeded mock templates active alongside live Meta templates
+    for legacy_tmpl in db.query(MessageTemplate).filter(MessageTemplate.template_name.like("meta_tmpl_%")).all():
+        legacy_tmpl.is_active = False
+
+    def _extract_meta_template_parts(remote_item: dict, fallback_header: str = "NONE"):
+        header_type = fallback_header
+        body_text = "Hello {{1}},\n\n{{2}}\n\nRegards,\nBALAJI TRADERS"
+        for comp in remote_item.get("components") or []:
+            if not isinstance(comp, dict):
+                continue
+            ctype = str(comp.get("type") or "").upper()
+            if ctype == "HEADER":
+                fmt = str(comp.get("format") or "NONE").upper()
+                if fmt in ("IMAGE", "TEXT", "NONE"):
+                    header_type = fmt
+            elif ctype == "BODY" and comp.get("text"):
+                body_text = str(comp.get("text"))
+        return header_type, body_text
+
+    # Upsert all real MARKETING templates returned by Meta WABA (plus configured promo templates)
+    configured_names = {cfg["text_template_name"], cfg["image_template_name"]}
+    for name, remote in by_name.items():
+        category = str(remote.get("category") or "MARKETING").upper()
+        if category != "MARKETING" and name not in configured_names:
+            continue
+        fallback_hdr = "IMAGE" if name == cfg["image_template_name"] else "NONE"
+        hdr_type, body_txt = _extract_meta_template_parts(remote, fallback_header=fallback_hdr)
+        local = db.query(MessageTemplate).filter(MessageTemplate.template_name == name).first()
+        if local:
+            local.meta_template_id = str(remote.get("id") or "")
+            local.approval_status = str(remote.get("status") or local.approval_status).upper()
+            local.is_active = True
+            if remote.get("language"):
+                local.language = remote["language"]
+            if remote.get("components"):
+                local.header_type = hdr_type
+                local.body_text = body_txt
+        else:
+            local = MessageTemplate(
+                template_name=name,
                 meta_template_id=str(remote.get("id") or ""),
-                category=str(remote.get("category") or "MARKETING").upper(),
+                category=category,
                 language=remote.get("language") or cfg["template_language"],
-                header_type=expected_header,
-                body_text="Hello {{1}},\n\n{{2}}\n\nRegards,\nBALAJI TRADERS",
+                header_type=hdr_type,
+                body_text=body_txt,
                 approval_status=str(remote.get("status") or "PENDING").upper(),
                 is_active=True,
-            ))
-            db.flush()
+            )
+            db.add(local)
+        synced.append({"name": name, "status": str(remote.get("status") or "PENDING").upper()})
 
-    local_templates = db.query(MessageTemplate).all()
-    for tmpl in local_templates:
-        remote = by_name.get(tmpl.template_name)
-        if remote:
-            tmpl.meta_template_id = str(remote.get("id") or "")
-            tmpl.approval_status = str(remote.get("status") or tmpl.approval_status).upper()
-            if remote.get("language"):
-                tmpl.language = remote["language"]
-            synced.append({"name": tmpl.template_name, "status": tmpl.approval_status})
     db.commit()
 
     return {

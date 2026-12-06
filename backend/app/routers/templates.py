@@ -4,8 +4,9 @@ from typing import List
 
 from app.database import get_db
 from app.models.models import MessageTemplate, User
+from app.runtime_config import get_effective_whatsapp_config
 from app.schemas.schemas import MessageTemplateUpdate, MessageTemplateResponse
-from app.security.auth import get_current_user, require_super_admin
+from app.security.auth import require_super_admin
 
 router = APIRouter(prefix="/templates", tags=["Message Templates"])
 
@@ -13,14 +14,16 @@ router = APIRouter(prefix="/templates", tags=["Message Templates"])
 @router.get("", response_model=List[MessageTemplateResponse])
 def get_templates(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(require_super_admin)
 ):
-    return (
-        db.query(MessageTemplate)
-        .filter(MessageTemplate.category == "MARKETING")
-        .order_by(MessageTemplate.template_name.asc())
-        .all()
+    cfg = get_effective_whatsapp_config(db)
+    query = db.query(MessageTemplate).filter(
+        MessageTemplate.category == "MARKETING",
+        MessageTemplate.is_active.is_(True),
     )
+    if cfg["effective_provider"] == "meta":
+        query = query.filter(~MessageTemplate.template_name.like("meta_tmpl_%"))
+    return query.order_by(MessageTemplate.template_name.asc()).all()
 
 
 @router.put("/{template_id}", response_model=MessageTemplateResponse)

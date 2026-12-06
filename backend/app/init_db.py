@@ -170,6 +170,13 @@ def init_database():
             if prov_row and (prov_row.value or "").strip().lower() == "mock":
                 prov_row.value = "meta"
 
+        # Deactivate legacy mock templates from older releases without breaking foreign keys
+        legacy_mock_tmpls = db.query(MessageTemplate).filter(
+            MessageTemplate.template_name.like("meta_tmpl_%")
+        ).all()
+        for legacy in legacy_mock_tmpls:
+            legacy.is_active = False
+
         db.commit()
 
         # 5. Reconcile existing customers into 6 weekday batches of 150 without data loss

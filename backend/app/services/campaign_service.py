@@ -388,6 +388,11 @@ class CampaignService:
 
             provider = get_whatsapp_provider(db)
             cfg = get_effective_whatsapp_config(db)
+            if cfg["effective_provider"] == "worker":
+                recompute_campaign_counts(db, campaign)
+                db.commit()
+                return {"success": True, "mode": "worker", "queued": len(queued_msgs)}
+
             template_name = campaign.template_name or cfg["text_template_name"]
             template_lang = cfg["template_language"]
 

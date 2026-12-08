@@ -108,7 +108,7 @@ export interface MediaUploadResponse {
 
 export interface CampaignReadiness {
   requested_provider: string;
-  effective_provider: 'mock' | 'meta';
+  effective_provider: 'mock' | 'meta' | 'worker';
   meta_token_configured: boolean;
   phone_number_id_configured: boolean;
   waba_id_configured?: boolean;

@@ -276,6 +276,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ triggerToast }) => {
             className="mt-1 w-full rounded-md border border-slate-300 p-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
           >
             <option value="mock">SANDBOX TEST MODE (Pre-Launch — No Real WhatsApp Charges)</option>
+            <option value="worker">EXTERNAL PLAYWRIGHT WORKER (Local Windows Script Sync)</option>
             <option value="meta">LIVE META WHATSAPP CLOUD API (Production Sending)</option>
           </select>
         </div>

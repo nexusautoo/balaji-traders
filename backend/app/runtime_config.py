@@ -78,7 +78,13 @@ def get_effective_whatsapp_config(db: Optional[Session] = None) -> Dict[str, str
 
     token_ready = api_token.strip() not in _PLACEHOLDER_TOKENS
     phone_ready = phone_number_id.strip() not in _PLACEHOLDER_PHONE_IDS
-    effective_provider = "meta" if (requested_provider == "meta" and token_ready and phone_ready) else "mock"
+
+    if requested_provider == "worker":
+        effective_provider = "worker"
+    elif requested_provider == "meta" and token_ready and phone_ready:
+        effective_provider = "meta"
+    else:
+        effective_provider = "mock"
 
     return {
         "requested_provider": requested_provider,
@@ -104,6 +110,25 @@ def check_whatsapp_readiness(db: Session, has_image: bool = False) -> Dict[str, 
     token_ready = cfg["api_token"].strip() not in _PLACEHOLDER_TOKENS
     phone_ready = cfg["phone_number_id"].strip() not in _PLACEHOLDER_PHONE_IDS
     waba_ready = cfg["account_id"].strip() not in _PLACEHOLDER_WABA_IDS
+    if cfg["requested_provider"] == "worker":
+        return {
+            "requested_provider": "worker",
+            "effective_provider": "worker",
+            "meta_token_configured": token_ready,
+            "phone_number_id_configured": phone_ready,
+            "waba_id_configured": waba_ready,
+            "text_template_name": cfg["text_template_name"],
+            "text_template_approved": True,
+            "image_template_name": cfg["image_template_name"],
+            "image_template_approved": True,
+            "template_language": cfg["template_language"],
+            "can_send": True,
+            "blockers": [],
+            "warnings": [
+                "External Playwright Worker Mode active. Keep wa_local_worker.py running on your Windows PC to send queued campaigns and update statuses."
+            ],
+        }
+
 
     text_tmpl = db.query(MessageTemplate).filter(
         MessageTemplate.template_name == cfg["text_template_name"]

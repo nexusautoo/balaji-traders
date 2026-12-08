@@ -14,7 +14,7 @@ from app.services.campaign_service import CampaignService
 
 from app.routers import (
     auth, batches, campaigns, templates,
-    notifications, settings as app_settings, webhooks
+    notifications, settings as app_settings, webhooks, worker
 )
 
 
@@ -106,6 +106,7 @@ app.include_router(templates.router, prefix=settings.API_V1_STR)
 app.include_router(notifications.router, prefix=settings.API_V1_STR)
 app.include_router(app_settings.router, prefix=settings.API_V1_STR)
 app.include_router(webhooks.router, prefix=settings.API_V1_STR)
+app.include_router(worker.router, prefix=settings.API_V1_STR)
 
 
 @app.get("/health")

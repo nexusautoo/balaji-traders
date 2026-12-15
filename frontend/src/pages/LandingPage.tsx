@@ -170,8 +170,17 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onNavigate }) => {
                 <MapPin className="h-4 w-4" />
                 <span>Registered Address (GST)</span>
               </div>
-              <p className="mt-3 text-sm font-medium text-slate-800 dark:text-slate-200 leading-relaxed">
+              <p className="mt-3 text-sm font-semibold text-slate-900 dark:text-white">
+                Balaji Traders
+              </p>
+              <p className="mt-0.5 text-xs font-medium text-slate-600 dark:text-slate-300">
+                Legal Name: Babita Kanodia (Proprietor)
+              </p>
+              <p className="mt-2 text-sm font-medium text-slate-800 dark:text-slate-200 leading-relaxed">
                 1-3-1026/8&amp;9, Kavadiguda Road, Kavadiguda, Hyderabad, Telangana 500080
+              </p>
+              <p className="mt-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
+                GSTIN: 36AGAPK2972M1Z4
               </p>
             </div>
 
@@ -213,7 +222,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({ onNavigate }) => {
       {/* Footer */}
       <footer className="border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 py-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400">
-          <p>&copy; 2026 Balaji Traders, Hyderabad</p>
+          <p>&copy; 2026 Babita Kanodia, trading as Balaji Traders, Hyderabad</p>
           <div className="flex items-center gap-5">
             <a
               href="/privacy-policy"

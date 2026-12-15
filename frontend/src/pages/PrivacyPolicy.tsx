@@ -55,7 +55,7 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({ onNavigate }) => {
 
           <section className="space-y-3 text-sm sm:text-base leading-relaxed text-slate-700 dark:text-slate-300">
             <p>
-              This Privacy Policy describes how <strong>Balaji Traders</strong> collects, uses, and protects contact and business information shared by retail partners, B2B buyers, and customers, including communications sent through the official Meta WhatsApp Business Cloud API.
+              This Privacy Policy describes how <strong>Babita Kanodia, trading as Balaji Traders</strong> collects, uses, and protects contact and business information shared by retail partners, B2B buyers, and customers, including communications sent through the official Meta WhatsApp Business Cloud API.
             </p>
           </section>
 
@@ -94,7 +94,7 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({ onNavigate }) => {
               3. Opt-Out &amp; Unsubscribe Instructions
             </h2>
             <p className="text-sm sm:text-base leading-relaxed text-slate-700 dark:text-slate-300">
-              We only send WhatsApp Business updates to customers and partners who have provided their consent or opted in to receive communications from Balaji Traders. You may opt out at any time:
+              We only send WhatsApp Business updates to customers and partners who have provided their consent or opted in to receive communications from Babita Kanodia, trading as Balaji Traders. You may opt out at any time:
             </p>
             <ul className="list-disc pl-5 space-y-1.5 text-sm sm:text-base text-slate-700 dark:text-slate-300">
               <li>
@@ -125,7 +125,7 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({ onNavigate }) => {
               4. Data Protection &amp; No Third-Party Selling
             </h2>
             <p className="text-sm sm:text-base leading-relaxed text-slate-700 dark:text-slate-300">
-              Balaji Traders implements appropriate administrative and technical safeguards to protect customer contact records from unauthorized access, misuse, or disclosure. We do <strong>not</strong> sell, rent, trade, or distribute customer phone numbers or contact lists to third-party marketers or brokers. Information is shared with service providers (such as Meta Platforms for WhatsApp Cloud API delivery) solely as required to transmit authorized messages.
+              Babita Kanodia, trading as Balaji Traders implements appropriate administrative and technical safeguards to protect customer contact records from unauthorized access, misuse, or disclosure. We do <strong>not</strong> sell, rent, trade, or distribute customer phone numbers or contact lists to third-party marketers or brokers. Information is shared with service providers (such as Meta Platforms for WhatsApp Cloud API delivery) solely as required to transmit authorized messages.
             </p>
           </section>
 
@@ -146,10 +146,14 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({ onNavigate }) => {
               For any questions about this Privacy Policy, opt-out requests, or data deletion inquiries, please contact:
             </p>
             <div className="space-y-2.5 text-sm text-slate-800 dark:text-slate-200">
-              <p className="font-bold">Balaji Traders</p>
+              <p className="font-bold">Babita Kanodia, trading as Balaji Traders</p>
               <p className="flex items-start gap-2">
                 <MapPin className="h-4 w-4 mt-0.5 shrink-0 text-blue-600 dark:text-blue-400" />
-                <span>1-3-1026/8&amp;9, Kavadiguda Road, Kavadiguda, Hyderabad, Telangana 500080</span>
+                <span>
+                  1-3-1026/8&amp;9, Kavadiguda Road, Kavadiguda, Hyderabad, Telangana 500080
+                  <br />
+                  <span className="font-semibold">GSTIN: 36AGAPK2972M1Z4</span>
+                </span>
               </p>
               <p className="flex items-center gap-2">
                 <Phone className="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
@@ -182,7 +186,7 @@ export const PrivacyPolicy: React.FC<PrivacyPolicyProps> = ({ onNavigate }) => {
       {/* Footer */}
       <footer className="border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80">
         <div className="max-w-4xl mx-auto px-4 sm:px-6 py-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400">
-          <p>&copy; 2026 Balaji Traders, Hyderabad</p>
+          <p>&copy; 2026 Babita Kanodia, trading as Balaji Traders, Hyderabad</p>
           <div className="flex items-center gap-5">
             <a
               href="/"

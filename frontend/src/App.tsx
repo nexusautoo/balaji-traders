@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { AuthProvider } from './contexts/AuthContext';
 import { useAuth } from './contexts/useAuth';
 import { Login } from './pages/Login';
+import { LandingPage } from './pages/LandingPage';
+import { PrivacyPolicy } from './pages/PrivacyPolicy';
 import { Sidebar } from './components/Sidebar';
 import { Navbar } from './components/Navbar';
 import { NotificationDrawer } from './components/NotificationDrawer';
@@ -32,6 +34,15 @@ const PAGE_TITLES: Record<string, string> = {
   account:   'Account Details',
 };
 
+type PublicRoute = 'home' | 'login' | 'privacy';
+
+function parsePublicRoute(pathname: string): PublicRoute {
+  const p = pathname.replace(/\/+$/, '') || '/';
+  if (p === '/login') return 'login';
+  if (p === '/privacy-policy' || p === '/privacy') return 'privacy';
+  return 'home';
+}
+
 function parseRoute(pathname: string): { tab: string; campaignId: number | null } {
   const p = pathname.replace(/\/+$/, '') || '/';
   if (p === '/compose') return { tab: 'compose', campaignId: null };
@@ -59,6 +70,9 @@ function pathForTab(tab: string, campaignId: number | null = null): string {
 const MainApp: React.FC = () => {
   const { user, isAuthenticated, isLoading } = useAuth();
   const initialRoute = parseRoute(typeof window !== 'undefined' ? window.location.pathname : '/dashboard');
+  const [publicRoute, setPublicRoute] = useState<PublicRoute>(() =>
+    parsePublicRoute(typeof window !== 'undefined' ? window.location.pathname : '/')
+  );
   const [currentTab, setCurrentTab] = useState<string>(initialRoute.tab);
   const [selectedDay, setSelectedDay] = useState<BatchDay>('MONDAY');
   const [activeCampaignId, setActiveCampaignId] = useState<number | null>(initialRoute.campaignId);
@@ -90,14 +104,59 @@ const MainApp: React.FC = () => {
     }
   }, [isSuperAdmin]);
 
+  const navigatePublic = useCallback((path: string) => {
+    const normalized = path.replace(/\/+$/, '') || '/';
+    const nextRoute = parsePublicRoute(normalized);
+    const targetPath =
+      nextRoute === 'login'
+        ? '/login'
+        : nextRoute === 'privacy'
+          ? normalized === '/privacy'
+            ? '/privacy'
+            : '/privacy-policy'
+          : '/';
+    setPublicRoute(nextRoute);
+    if (typeof window !== 'undefined') {
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState(null, '', targetPath);
+      }
+      window.scrollTo({ top: 0, behavior: 'auto' });
+    }
+  }, []);
+
   // Enforce client-side URL route guards & browser back/forward navigation
   useEffect(() => {
     if (isLoading) return;
     if (!isAuthenticated) {
-      if (window.location.pathname !== '/login') {
-        window.history.replaceState(null, '', '/login');
+      const p = window.location.pathname.replace(/\/+$/, '') || '/';
+      const parsed = parsePublicRoute(p);
+      const isAllowedPublicPath =
+        p === '/' || p === '/login' || p === '/privacy-policy' || p === '/privacy';
+      if (!isAllowedPublicPath) {
+        window.history.replaceState(null, '', '/');
       }
-      return;
+      const syncPublicTimer = setTimeout(() => {
+        setPublicRoute(parsed);
+      }, 0);
+
+      const onPopState = () => {
+        const currentPath = window.location.pathname.replace(/\/+$/, '') || '/';
+        const nextPublic = parsePublicRoute(currentPath);
+        setPublicRoute(nextPublic);
+        const allowed =
+          currentPath === '/' ||
+          currentPath === '/login' ||
+          currentPath === '/privacy-policy' ||
+          currentPath === '/privacy';
+        if (!allowed) {
+          window.history.replaceState(null, '', '/');
+        }
+      };
+      window.addEventListener('popstate', onPopState);
+      return () => {
+        clearTimeout(syncPublicTimer);
+        window.removeEventListener('popstate', onPopState);
+      };
     }
 
     const p = window.location.pathname.replace(/\/+$/, '') || '/';
@@ -182,7 +241,13 @@ const MainApp: React.FC = () => {
   }
 
   if (!isAuthenticated) {
-    return <Login />;
+    if (publicRoute === 'login') {
+      return <Login onBackToHome={() => navigatePublic('/')} />;
+    }
+    if (publicRoute === 'privacy') {
+      return <PrivacyPolicy onNavigate={navigatePublic} />;
+    }
+    return <LandingPage onNavigate={navigatePublic} />;
   }
 
   const renderContent = () => {

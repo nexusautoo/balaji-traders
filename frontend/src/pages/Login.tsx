@@ -1,8 +1,12 @@
 import React, { useState } from 'react';
 import { useAuth } from '../contexts/useAuth';
-import { Lock, User, ArrowRight, AlertCircle, Eye, EyeOff } from 'lucide-react';
+import { Lock, User, ArrowRight, ArrowLeft, AlertCircle, Eye, EyeOff } from 'lucide-react';
 
-export const Login: React.FC = () => {
+interface LoginProps {
+  onBackToHome?: () => void;
+}
+
+export const Login: React.FC<LoginProps> = ({ onBackToHome }) => {
   const { login } = useAuth();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -119,6 +123,22 @@ export const Login: React.FC = () => {
               )}
             </button>
           </form>
+        </div>
+
+        <div className="text-center">
+          <a
+            href="/"
+            onClick={(e) => {
+              if (!onBackToHome) return;
+              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+              e.preventDefault();
+              onBackToHome();
+            }}
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-400 hover:text-blue-400 transition"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            <span>Back to Balaji Traders Home</span>
+          </a>
         </div>
 
         <div className="text-center text-[11px] text-slate-400">

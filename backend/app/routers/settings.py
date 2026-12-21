@@ -337,12 +337,11 @@ async def send_single_test_message(
         })
 
     components.append({
-        "type": "body",
-        "parameters": [
-            {"type": "text", "text": "Balaji Test User"},
-            {"type": "text", "text": sanitize_template_param(req.message_text)},
-        ],
-    })
+    "type": "body",
+    "parameters": [
+        {"type": "text", "text": "Vishruth"},
+    ],
+})
 
     send_res = await provider.send_template_message(
         recipient_phone=norm_phone,

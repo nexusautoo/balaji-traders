@@ -13,7 +13,14 @@ from app.integrations.whatsapp_provider import (
     normalize_phone_number,
     sanitize_template_param,
 )
-from app.models.models import SystemSetting, MessageTemplate, CampaignMedia, User, AuditLog
+from app.models.models import (
+    SystemSetting,
+    MessageTemplate,
+    CampaignMedia,
+    WhatsAppMessage,
+    User,
+    AuditLog,
+)
 from app.runtime_config import (
     SECRET_SETTING_KEYS,
     _PLACEHOLDER_PHONE_IDS,
@@ -297,21 +304,35 @@ async def send_single_test_message(
     current_user: User = Depends(require_super_admin),
 ):
     """
-    Send 1 SINGLE live WhatsApp Marketing template message to a test number
-    (e.g., your own phone) so you can verify rendering & image attachment
-    before sending to a 150-customer weekday batch.
+    Send one live WhatsApp test template message and save its
+    Meta message ID for delivery-status tracking.
     """
+
     norm_phone = normalize_phone_number(req.phone_number)
+
     if not is_valid_phone(norm_phone):
-        raise HTTPException(status_code=400, detail=f"Invalid Indian mobile number: {req.phone_number}")
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid Indian mobile number: {req.phone_number}"
+        )
 
     has_image = req.media_id is not None
     readiness = check_whatsapp_readiness(db, has_image=has_image)
+
     if not readiness["can_send"]:
-        raise HTTPException(status_code=400, detail="; ".join(readiness["blockers"]))
+        raise HTTPException(
+            status_code=400,
+            detail="; ".join(readiness["blockers"])
+        )
 
     cfg = get_effective_whatsapp_config(db)
-    template_name = cfg["image_template_name"] if has_image else cfg["text_template_name"]
+
+    template_name = (
+        cfg["image_template_name"]
+        if has_image
+        else cfg["text_template_name"]
+    )
+
     provider = MetaWhatsAppCloudProvider(
         api_token=cfg["api_token"],
         phone_number_id=cfg["phone_number_id"],
@@ -324,24 +345,46 @@ async def send_single_test_message(
         provider = MockWhatsAppProvider()
 
     components = []
+
     if has_image:
-        media_obj = db.query(CampaignMedia).filter(CampaignMedia.id == req.media_id).first()
+        media_obj = db.query(CampaignMedia).filter(
+            CampaignMedia.id == req.media_id
+        ).first()
+
         if not media_obj:
-            raise HTTPException(status_code=404, detail="Uploaded test image not found.")
-        up_res = await provider.upload_media(media_obj.data, media_obj.content_type, media_obj.filename)
+            raise HTTPException(
+                status_code=404,
+                detail="Uploaded test image not found."
+            )
+
+        up_res = await provider.upload_media(
+            media_obj.data,
+            media_obj.content_type,
+            media_obj.filename
+        )
+
         if not up_res["success"]:
-            raise HTTPException(status_code=400, detail=up_res.get("failure_reason") or "Image upload failed.")
+            raise HTTPException(
+                status_code=400,
+                detail=up_res.get("failure_reason") or "Image upload failed."
+            )
+
         components.append({
             "type": "header",
-            "parameters": [{"type": "image", "image": {"id": up_res["media_id"]}}],
+            "parameters": [
+                {
+                    "type": "image",
+                    "image": {"id": up_res["media_id"]}
+                }
+            ],
         })
 
     components.append({
-    "type": "body",
-    "parameters": [
-        {"type": "text", "text": "Vishruth"},
-    ],
-})
+        "type": "body",
+        "parameters": [
+            {"type": "text", "text": "Vishruth"}
+        ],
+    })
 
     send_res = await provider.send_template_message(
         recipient_phone=norm_phone,
@@ -349,8 +392,45 @@ async def send_single_test_message(
         language_code=cfg["template_language"],
         components=components,
     )
+
     if not send_res["success"]:
-        raise HTTPException(status_code=400, detail=send_res.get("failure_reason") or "Test message failed.")
+        raise HTTPException(
+            status_code=400,
+            detail=send_res.get("failure_reason") or "Test message failed."
+        )
+
+    # Find the matching local template
+    template = db.query(MessageTemplate).filter(
+        MessageTemplate.template_name == template_name
+    ).first()
+
+    # Save the accepted message, even when the recipient
+    # is not present in the CRM customer database.
+    test_message = WhatsAppMessage(
+        customer_id=None,
+        phone_number=norm_phone,
+        message_type="TEST",
+        template_id=template.id if template else None,
+        content_preview=f"Test message using template: {template_name}",
+        whatsapp_message_id=send_res.get("message_id"),
+        status=send_res.get("status") or "SUBMITTED",
+        api_response_raw=send_res.get("raw_response") or {},
+    )
+
+    try:
+        db.add(test_message)
+        db.commit()
+        db.refresh(test_message)
+
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                "Meta accepted the message, but the application "
+                "could not save its tracking record. Check backend logs."
+            )
+        )
 
     return {
         "success": True,
@@ -358,6 +438,7 @@ async def send_single_test_message(
         "phone_number": norm_phone,
         "template_name": template_name,
         "message_id": send_res["message_id"],
-        "status": send_res["status"],
-        "message": f"1 test message sent ({cfg['effective_provider'].upper()}) to {norm_phone}.",
+        "status": test_message.status,
+        "database_message_id": test_message.id,
+        "message": "Meta accepted the test message and its tracking record was saved.",
     }

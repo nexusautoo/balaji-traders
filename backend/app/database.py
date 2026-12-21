@@ -119,6 +119,13 @@ def ensure_schema_migrations(target_engine=None):
             except Exception:
                 pass
 
+                # On PostgreSQL, allow test messages without a CRM customer
+        if eng.dialect.name == "postgresql" and "whatsapp_messages" in existing_tables:
+            conn.execute(text(
+                "ALTER TABLE whatsapp_messages "
+                "ALTER COLUMN customer_id DROP NOT NULL"
+            ))
+
 
 def backup_sqlite_database(backup_dir: Optional[str] = None, keep_last: int = 14) -> Optional[str]:
     """Create a WAL-safe online backup of the SQLite database without external CLI tools."""

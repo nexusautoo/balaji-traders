@@ -78,6 +78,12 @@ async def process_whatsapp_webhook(
                         continue
                     wamid = st.get("id")
                     status_str = str(st.get("status", "")).upper()  # SENT, DELIVERED, READ, FAILED
+                    print(
+    f"[WHATSAPP WEBHOOK] "
+    f"Message ID: {wamid} | "
+    f"Status: {status_str} | "
+    f"Matched: checking database"
+)
 
                     msg = None
                     if wamid:

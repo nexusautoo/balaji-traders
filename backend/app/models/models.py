@@ -201,37 +201,77 @@ class FestivalGreeting(Base):
 class WhatsAppMessage(Base):
     __tablename__ = "whatsapp_messages"
     __table_args__ = (
-        UniqueConstraint("campaign_id", "customer_id", name="uq_campaign_customer_message"),
+        UniqueConstraint(
+            "campaign_id",
+            "customer_id",
+            name="uq_campaign_customer_message"
+        ),
     )
 
     id = Column(Integer, primary_key=True, index=True)
-    customer_id = Column(Integer, ForeignKey("customers.id"), nullable=False, index=True)
+
+    # Nullable allows test messages that are not linked to CRM customers.
+    customer_id = Column(
+        Integer,
+        ForeignKey("customers.id"),
+        nullable=True,
+        index=True
+    )
+
     phone_number = Column(String(50), nullable=False)
-    message_type = Column(String(50), default="PROMOTION")  # PROMOTION
+    message_type = Column(String(50), default="PROMOTION")
     batch_day = Column(String(20), nullable=True, index=True)
-    template_id = Column(Integer, ForeignKey("message_templates.id"), nullable=True)
-    campaign_id = Column(Integer, ForeignKey("campaigns.id"), nullable=True, index=True)
-    festival_id = Column(Integer, ForeignKey("festival_greetings.id"), nullable=True)
+
+    template_id = Column(
+        Integer,
+        ForeignKey("message_templates.id"),
+        nullable=True
+    )
+
+    campaign_id = Column(
+        Integer,
+        ForeignKey("campaigns.id"),
+        nullable=True,
+        index=True
+    )
+
+    festival_id = Column(
+        Integer,
+        ForeignKey("festival_greetings.id"),
+        nullable=True
+    )
+
     content_preview = Column(Text, nullable=False)
     whatsapp_message_id = Column(String(120), nullable=True, index=True)
     meta_media_id = Column(String(100), nullable=True)
-    status = Column(String(50), default="QUEUED", index=True)  # QUEUED, SENDING, SUBMITTED, SENT, DELIVERED, READ, FAILED, SKIPPED
+
+    status = Column(
+        String(50),
+        default="QUEUED",
+        index=True
+    )
+
     error_code = Column(String(50), nullable=True)
     failure_reason = Column(Text, nullable=True)
     api_response_raw = Column(JSON, nullable=True)
+
     retry_count = Column(Integer, default=0)
     last_retry_at = Column(DateTime, nullable=True)
     scheduled_at = Column(DateTime, nullable=True)
     sent_at = Column(DateTime, nullable=True)
     delivered_at = Column(DateTime, nullable=True)
     read_at = Column(DateTime, nullable=True)
+
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow)
+    updated_at = Column(
+        DateTime,
+        default=datetime.datetime.utcnow,
+        onupdate=datetime.datetime.utcnow
+    )
 
     customer = relationship("Customer", back_populates="messages")
     template = relationship("MessageTemplate", back_populates="messages")
     campaign = relationship("Campaign", back_populates="messages")
-
 
 class AutomationJob(Base):
     __tablename__ = "automation_jobs"

@@ -445,8 +445,9 @@ class CampaignService:
                     components.append({
                         "type": "body",
                         "parameters": [
+                            # The approved re_engagement template currently has
+                            # exactly one body variable: {{1}} (customer name).
                             {"type": "text", "text": sanitize_template_param(cust_name)},
-                            {"type": "text", "text": clean_msg_param},
                         ]
                     })
                     payloads.append({

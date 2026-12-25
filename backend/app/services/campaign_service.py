@@ -5,14 +5,21 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from app.models.models import (
-    Campaign, CampaignMedia, Customer, WhatsAppMessage, MessageTemplate,
-    AuditLog, SystemNotification, User, BATCH_DAYS
+    Campaign, CampaignMedia, Customer, CustomerCategory, CustomerCategoryLink,
+    WhatsAppMessage, MessageTemplate, AuditLog, SystemNotification, User, BATCH_DAYS
 )
 from app.integrations.whatsapp_provider import (
-    get_whatsapp_provider, dispatch_provider_batch, is_valid_phone, sanitize_template_param
+    TemplateValidationError,
+    get_whatsapp_provider,
+    dispatch_provider_batch,
+    is_valid_phone,
+    normalize_phone_number,
+    sanitize_template_param,
+    validate_and_build_template_components,
 )
 from app.runtime_config import check_whatsapp_readiness, get_effective_whatsapp_config
 from app.services.batch_service import compute_customer_validations, get_current_week_key
+from app.services.category_customer_service import is_customer_opted_in, _load_categories_for_customers
 
 
 class DuplicateWeekConfirmationError(Exception):
@@ -104,7 +111,10 @@ def serialize_campaign_summary(db: Session, c: Campaign, already_existed: bool =
     return {
         "id": c.id,
         "name": c.name,
-        "batch_day": c.batch_day or "UNASSIGNED",
+        "batch_day": c.batch_day or "CATEGORY",
+        "targeting_mode": c.targeting_mode or ("BATCH" if c.batch_day in BATCH_DAYS else "CATEGORY"),
+        "category_ids": c.category_ids or [],
+        "category_name": c.category_name,
         "message_text": c.message_text or c.description or "",
         "template_name": c.template_name or (c.template.template_name if c.template else None),
         "media_id": c.media_id,
@@ -143,19 +153,151 @@ def _get_campaign_lock(campaign_id: int) -> asyncio.Lock:
 
 class CampaignService:
     @staticmethod
+    def preview_campaign_recipients(
+        db: Session,
+        targeting_mode: str = "CATEGORY",
+        category_ids: Optional[List[int]] = None,
+        batch_day: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        mode = (targeting_mode or "CATEGORY").strip().upper()
+        if mode not in ("CATEGORY", "ALL_OPTED_IN", "BATCH"):
+            raise ValueError("targeting_mode must be CATEGORY, ALL_OPTED_IN, or BATCH.")
+
+        category_names: List[str] = []
+        if mode == "CATEGORY":
+            clean_cat_ids = sorted({int(cid) for cid in (category_ids or [])})
+            if not clean_cat_ids:
+                return {
+                    "targeting_mode": mode,
+                    "category_ids": [],
+                    "category_names": [],
+                    "total_matched": 0,
+                    "eligible_count": 0,
+                    "duplicate_count": 0,
+                    "opted_out_count": 0,
+                    "invalid_count": 0,
+                    "recipients": [],
+                }
+            cats = db.query(CustomerCategory).filter(CustomerCategory.id.in_(clean_cat_ids)).order_by(CustomerCategory.name.asc()).all()
+            category_names = [c.name for c in cats]
+            matched_cust_ids = {
+                r[0]
+                for r in db.query(CustomerCategoryLink.customer_id)
+                .filter(CustomerCategoryLink.category_id.in_(clean_cat_ids))
+                .all()
+            }
+            candidates = (
+                db.query(Customer)
+                .filter(Customer.id.in_(matched_cust_ids), Customer.status != "DELETED")
+                .order_by(Customer.updated_at.desc(), Customer.id.asc())
+                .all()
+            ) if matched_cust_ids else []
+        elif mode == "BATCH":
+            day = (batch_day or "").strip().upper()
+            if day not in BATCH_DAYS:
+                raise ValueError(f"Invalid batch_day '{batch_day}'.")
+            all_cust = db.query(Customer).filter(Customer.status != "DELETED").order_by(Customer.batch_position.asc(), Customer.id.asc()).all()
+            candidates = [c for c in all_cust if c.batch_day == day]
+            category_names = [f"{day.title()} Batch"]
+        else:
+            candidates = (
+                db.query(Customer)
+                .filter(Customer.status != "DELETED")
+                .order_by(Customer.updated_at.desc(), Customer.id.asc())
+                .all()
+            )
+            category_names = ["All Opted-In Customers"]
+
+        cat_map = _load_categories_for_customers(db, [c.id for c in candidates])
+
+        seen_phones: Dict[str, Customer] = {}
+        recipients = []
+        eligible_count = 0
+        duplicate_count = 0
+        opted_out_count = 0
+        invalid_count = 0
+
+        # Sort eligible/opted-in cleanly so valid records take precedence over duplicates
+        for cust in candidates:
+            norm_phone = normalize_phone_number(cust.mobile or cust.normalized_phone)
+            opted_in = is_customer_opted_in(cust)
+            phone_valid = is_valid_phone(norm_phone)
+            dup_reason = None
+
+            if not opted_in:
+                v_status = "OPTED_OUT"
+                opted_out_count += 1
+            elif not phone_valid:
+                v_status = "INVALID_PHONE"
+                invalid_count += 1
+            elif norm_phone in seen_phones:
+                v_status = "DUPLICATE"
+                duplicate_count += 1
+                dup_of = seen_phones[norm_phone]
+                dup_reason = f"Duplicate phone of {dup_of.customer_name} ({norm_phone})"
+            else:
+                v_status = "VALID"
+                seen_phones[norm_phone] = cust
+                eligible_count += 1
+
+            recipients.append({
+                "id": cust.id,
+                "customer_name": cust.customer_name,
+                "business_name": cust.business_name,
+                "city": cust.city,
+                "mobile": cust.mobile,
+                "normalized_phone": norm_phone,
+                "marketing_opt_in": opted_in,
+                "is_phone_valid": phone_valid,
+                "is_eligible": v_status == "VALID",
+                "validation_status": v_status,
+                "duplicate_reason": dup_reason,
+                "added_by_balaji": cust.created_by_role == "balaji_owner",
+                "created_by_role": cust.created_by_role or "nexus_admin",
+                "categories": cat_map.get(cust.id, []),
+                "batch_day": cust.batch_day or "UNASSIGNED",
+            })
+
+        return {
+            "targeting_mode": mode,
+            "category_ids": category_ids or [],
+            "category_names": category_names,
+            "total_matched": len(recipients),
+            "eligible_count": eligible_count,
+            "duplicate_count": duplicate_count,
+            "opted_out_count": opted_out_count,
+            "invalid_count": invalid_count,
+            "recipients": recipients,
+        }
+
+    @staticmethod
     def create_manual_campaign(
         db: Session,
-        batch_day: str,
-        message_text: str,
-        user: User,
+        batch_day: Optional[str] = None,
+        message_text: str = "",
+        user: User = None,
         media_id: Optional[int] = None,
         campaign_name: Optional[str] = None,
         confirm_duplicate_week: bool = False,
         idempotency_key: Optional[str] = None,
+        targeting_mode: Optional[str] = None,
+        category_ids: Optional[List[int]] = None,
+        selected_customer_ids: Optional[List[int]] = None,
+        excluded_customer_ids: Optional[List[int]] = None,
+        template_id: Optional[int] = None,
+        template_name: Optional[str] = None,
+        template_params: Optional[List[str]] = None,
+        header_image_url: Optional[str] = None,
     ) -> tuple[Campaign, bool]:
-        day = batch_day.strip().upper()
-        if day not in BATCH_DAYS:
-            raise ValueError(f"Invalid day '{batch_day}'. Select Monday through Saturday.")
+        eff_mode = (targeting_mode or ("CATEGORY" if category_ids else "BATCH")).strip().upper()
+        if eff_mode not in ("CATEGORY", "ALL_OPTED_IN", "BATCH"):
+            raise ValueError("Invalid targeting_mode. Must be CATEGORY, ALL_OPTED_IN, or BATCH.")
+
+        day: Optional[str] = None
+        if eff_mode == "BATCH":
+            day = (batch_day or "").strip().upper()
+            if day not in BATCH_DAYS:
+                raise ValueError(f"Invalid day '{batch_day}'. Select Monday through Saturday.")
 
         clean_key = (idempotency_key or "").strip()[:64] or None
         if clean_key:
@@ -163,43 +305,23 @@ class CampaignService:
             if existing_camp:
                 return existing_camp, True
 
-        # Prevent rapid double-click / concurrent in-flight campaigns for the same day
+        # Prevent rapid double-click / concurrent in-flight campaigns for the same target
         active_cutoff = datetime.datetime.utcnow() - datetime.timedelta(minutes=15)
-        in_flight = (
-            db.query(Campaign)
-            .filter(
-                Campaign.batch_day == day,
-                Campaign.status.in_(["QUEUED", "SENDING"]),
-                Campaign.created_at >= active_cutoff,
-            )
-            .first()
+        in_flight_q = db.query(Campaign).filter(
+            Campaign.status.in_(["QUEUED", "SENDING"]),
+            Campaign.created_at >= active_cutoff,
         )
-        if in_flight:
+        if eff_mode == "BATCH":
+            in_flight_q = in_flight_q.filter(Campaign.batch_day == day)
+        else:
+            in_flight_q = in_flight_q.filter(Campaign.targeting_mode == eff_mode)
+        in_flight = in_flight_q.first()
+        if in_flight and (eff_mode == "BATCH" or (in_flight.category_ids or []) == sorted(category_ids or [])):
             raise ConcurrentCampaignError(
-                f"A campaign for {day.title()} ('{in_flight.name}') is already in progress."
+                f"A campaign ('{in_flight.name}') for this audience is already in progress."
             )
 
-        clean_msg = message_text.strip()
-        if not clean_msg:
-            raise ValueError("Promotional message cannot be empty.")
-
-        # Short-window duplicate blast guard even if idempotency_key was omitted
-        short_window = datetime.datetime.utcnow() - datetime.timedelta(seconds=30)
-        recent_same = (
-            db.query(Campaign)
-            .filter(
-                Campaign.batch_day == day,
-                Campaign.created_by_id == user.id,
-                Campaign.message_text == clean_msg,
-                Campaign.media_id == media_id,
-                Campaign.created_at >= short_window,
-            )
-            .first()
-        )
-        if recent_same:
-            raise ConcurrentCampaignError(
-                f"Identical campaign for {day.title()} was just submitted seconds ago. Please wait before re-sending."
-            )
+        clean_msg = (message_text or "").strip()
 
         media_obj: Optional[CampaignMedia] = None
         if media_id is not None:
@@ -207,55 +329,167 @@ class CampaignService:
             if not media_obj:
                 raise ValueError("Uploaded image not found. Please upload JPG, JPEG, or PNG again.")
 
-        # Check API & Marketing Template readiness
-        readiness = check_whatsapp_readiness(db, has_image=(media_obj is not None))
+        cfg = get_effective_whatsapp_config(db)
+        selected_tmpl: Optional[MessageTemplate] = None
+        if template_id is not None:
+            selected_tmpl = db.query(MessageTemplate).filter(MessageTemplate.id == template_id).first()
+            if not selected_tmpl:
+                raise ValueError("Selected WhatsApp template was not found.")
+            selected_template_name = selected_tmpl.template_name
+        elif template_name and template_name.strip():
+            selected_template_name = template_name.strip()
+            selected_tmpl = db.query(MessageTemplate).filter(
+                MessageTemplate.template_name == selected_template_name
+            ).first()
+            if not selected_tmpl:
+                raise ValueError(f"WhatsApp template '{selected_template_name}' was not found.")
+        else:
+            has_img = (media_obj is not None) or bool((header_image_url or "").strip())
+            selected_template_name = cfg["image_template_name"] if has_img else cfg["text_template_name"]
+            selected_tmpl = db.query(MessageTemplate).filter(
+                MessageTemplate.template_name == selected_template_name
+            ).first()
+
+        # Require message text unless user provided explicit template_params or a 0/1-var template
+        if not clean_msg and template_params is None:
+            if selected_tmpl:
+                from app.integrations.whatsapp_provider import get_template_requirements
+                reqs = get_template_requirements(selected_tmpl)
+                if reqs["expected_body_count"] >= 2:
+                    raise ValueError("Promotional message cannot be empty.")
+            else:
+                raise ValueError("Promotional message cannot be empty.")
+
+        # Short-window duplicate blast guard even if idempotency_key was omitted
+        short_window = datetime.datetime.utcnow() - datetime.timedelta(seconds=30)
+        recent_same_q = db.query(Campaign).filter(
+            Campaign.created_by_id == user.id,
+            Campaign.targeting_mode == eff_mode,
+            Campaign.message_text == clean_msg,
+            Campaign.media_id == media_id,
+            Campaign.created_at >= short_window,
+        )
+        if eff_mode == "BATCH":
+            recent_same_q = recent_same_q.filter(Campaign.batch_day == day)
+        recent_same = recent_same_q.first()
+        if recent_same and (eff_mode == "BATCH" or (recent_same.category_ids or []) == sorted(category_ids or [])):
+            raise ConcurrentCampaignError(
+                "Identical campaign was just submitted seconds ago. Please wait before re-sending."
+            )
+
+        # Check API & Template readiness
+        has_header_img = (media_obj is not None) or bool((header_image_url or "").strip())
+        readiness = check_whatsapp_readiness(
+            db,
+            has_image=has_header_img,
+            template_name=selected_template_name if (template_id is not None or template_name) else None,
+        )
         if not readiness["can_send"]:
             raise CampaignReadinessError(
                 "; ".join(readiness["blockers"]),
                 readiness["blockers"],
             )
 
-        # Weekly duplicate guard — requires explicit confirmation if batch already sent this week
+        # Strict Meta Error 132000 Pre-Send Template Parameter Validation (FAIL FAST)
+        if selected_tmpl:
+            try:
+                validate_and_build_template_components(
+                    template=selected_tmpl,
+                    recipient_name="Sample Customer",
+                    message_text=clean_msg,
+                    explicit_params=template_params,
+                    header_media_id="pending_upload" if media_obj is not None else None,
+                    header_image_url=header_image_url,
+                )
+            except TemplateValidationError as tv_err:
+                raise ValueError(str(tv_err))
+
+        # Resolve target audience
         week_key = get_current_week_key()
-        prior_this_week = (
-            db.query(Campaign)
-            .filter(
-                Campaign.batch_day == day,
-                Campaign.week_key == week_key,
-                Campaign.status != "CANCELLED",
+        clean_cat_ids = sorted({int(cid) for cid in (category_ids or [])})
+        category_label: Optional[str] = None
+
+        if eff_mode == "BATCH":
+            prior_this_week = (
+                db.query(Campaign)
+                .filter(
+                    Campaign.batch_day == day,
+                    Campaign.week_key == week_key,
+                    Campaign.status != "CANCELLED",
+                )
+                .order_by(Campaign.created_at.desc())
+                .first()
             )
-            .order_by(Campaign.created_at.desc())
-            .first()
-        )
-        if prior_this_week and not confirm_duplicate_week:
-            raise DuplicateWeekConfirmationError(day, week_key, prior_this_week.name)
+            if prior_this_week and not confirm_duplicate_week:
+                raise DuplicateWeekConfirmationError(day, week_key, prior_this_week.name)
 
-        # Compute global cross-batch & within-batch duplicate validations across ALL customers
-        all_customers = db.query(Customer).order_by(Customer.batch_position.asc(), Customer.id.asc()).all()
-        validations = compute_customer_validations(all_customers)
+            all_customers = (
+                db.query(Customer)
+                .filter(Customer.status != "DELETED")
+                .order_by(Customer.batch_position.asc(), Customer.id.asc())
+                .all()
+            )
+            validations = compute_customer_validations(all_customers)
+            recipients = [c for c in all_customers if c.batch_day == day]
+            if not recipients:
+                raise ValueError(f"No customers found in the {day.title()} batch.")
+            category_label = f"{day.title()} Batch"
+        elif eff_mode == "CATEGORY":
+            if not clean_cat_ids:
+                raise ValueError("Select at least one Customer Category before sending.")
+            cats = db.query(CustomerCategory).filter(CustomerCategory.id.in_(clean_cat_ids)).order_by(CustomerCategory.name.asc()).all()
+            if not cats:
+                raise ValueError("Selected customer category does not exist.")
+            category_label = ", ".join(c.name for c in cats)[:255]
+            matched_cust_ids = {
+                r[0]
+                for r in db.query(CustomerCategoryLink.customer_id)
+                .filter(CustomerCategoryLink.category_id.in_(clean_cat_ids))
+                .all()
+            }
+            recipients = (
+                db.query(Customer)
+                .filter(Customer.id.in_(matched_cust_ids), Customer.status != "DELETED")
+                .order_by(Customer.id.asc())
+                .all()
+            ) if matched_cust_ids else []
+            if not recipients:
+                raise ValueError(f"No customers found in category '{category_label}'.")
+            validations = None
+        else:
+            category_label = "All Opted-In Customers"
+            recipients = (
+                db.query(Customer)
+                .filter(Customer.status != "DELETED")
+                .order_by(Customer.id.asc())
+                .all()
+            )
+            if not recipients:
+                raise ValueError("No customers found in database.")
+            validations = None
 
-        # Select ONLY the customers assigned to the selected weekday batch
-        recipients = [c for c in all_customers if c.batch_day == day]
-        if not recipients:
-            raise ValueError(f"No customers found in the {day.title()} batch.")
-
-        cfg = get_effective_whatsapp_config(db)
-        selected_template_name = (
-            cfg["image_template_name"] if media_obj is not None else cfg["text_template_name"]
-        )
-        template = db.query(MessageTemplate).filter(
-            MessageTemplate.template_name == selected_template_name
-        ).first()
+        selected_set = set(int(x) for x in selected_customer_ids) if selected_customer_ids is not None else None
+        excluded_set = set(int(x) for x in excluded_customer_ids) if excluded_customer_ids else set()
 
         now = datetime.datetime.utcnow()
-        title = (campaign_name or "").strip() or f"{day.title()} Batch Campaign ({now.strftime('%d %b %Y')})"
+        default_title = (
+            f"{day.title()} Batch Campaign ({now.strftime('%d %b %Y')})"
+            if eff_mode == "BATCH"
+            else f"{category_label} Campaign ({now.strftime('%d %b %Y')})"
+        )
+        title = (campaign_name or "").strip() or default_title
 
         campaign = Campaign(
             name=title,
-            description=clean_msg[:200],
-            batch_day=day,
-            message_text=clean_msg,
-            template_id=template.id if template else None,
+            description=(clean_msg or title)[:200],
+            batch_day=day if eff_mode == "BATCH" else "CATEGORY",
+            targeting_mode=eff_mode,
+            category_ids=clean_cat_ids if eff_mode == "CATEGORY" else None,
+            category_name=category_label,
+            template_params={"params": template_params, "header_image_url": header_image_url}
+            if (template_params is not None or header_image_url) else None,
+            message_text=clean_msg or (selected_tmpl.body_text if selected_tmpl else ""),
+            template_id=selected_tmpl.id if selected_tmpl else None,
             template_name=selected_template_name,
             media_id=media_obj.id if media_obj else None,
             image_filename=media_obj.filename if media_obj else None,
@@ -263,7 +497,7 @@ class CampaignService:
             meta_media_id=media_obj.meta_media_id if media_obj else None,
             week_key=week_key,
             idempotency_key=clean_key,
-            audience_type=f"BATCH_{day}",
+            audience_type=f"BATCH_{day}" if eff_mode == "BATCH" else eff_mode,
             target_count=len(recipients),
             pending_count=0,
             status="QUEUED",
@@ -275,31 +509,65 @@ class CampaignService:
         db.add(campaign)
         db.flush()
 
-        # Deduplicate recipients both across batches & within this campaign so NO phone is ever billed twice
+        # Deduplicate recipients by normalized_phone & enforce marketing_opt_in
         seen_customer_ids = set()
         seen_valid_phones = set()
+        queued_count = 0
 
         for cust in recipients:
             if cust.id in seen_customer_ids:
                 continue
             seen_customer_ids.add(cust.id)
 
-            v = validations.get(cust.id)
-            norm_phone = v["normalized_phone"] if v else cust.normalized_phone
-            preview_text = f"Hello {cust.customer_name},\n\n{clean_msg}\n\nRegards,\nBALAJI TRADERS"
+            if cust.id in excluded_set:
+                continue
+            if selected_set is not None and cust.id not in selected_set:
+                continue
 
-            if v and v["validation_status"] == "OPTED_OUT":
+            if validations is not None:
+                v = validations.get(cust.id)
+                norm_phone = v["normalized_phone"] if v else normalize_phone_number(cust.mobile)
+                v_status = v["validation_status"] if v else "VALID"
+                dup_reason = v.get("duplicate_reason") if v else None
+            else:
+                norm_phone = normalize_phone_number(cust.mobile or cust.normalized_phone)
+                if not is_customer_opted_in(cust):
+                    v_status = "OPTED_OUT"
+                elif not is_valid_phone(norm_phone):
+                    v_status = "INVALID_PHONE"
+                else:
+                    v_status = "VALID"
+                dup_reason = None
+
+            if selected_tmpl and selected_tmpl.body_text:
+                preview_text = selected_tmpl.body_text
+                try:
+                    built_comps = validate_and_build_template_components(
+                        template=selected_tmpl,
+                        recipient_name=cust.customer_name,
+                        message_text=clean_msg,
+                        explicit_params=template_params,
+                        header_media_id="pending_upload" if media_obj is not None else None,
+                        header_image_url=header_image_url,
+                    )
+                    bcomp = next((c for c in built_comps if c.get("type") == "body"), None)
+                    if bcomp:
+                        for pidx, pval in enumerate(bcomp.get("parameters", []), start=1):
+                            preview_text = preview_text.replace(f"{{{{{pidx}}}}}", pval.get("text", ""))
+                except Exception:
+                    preview_text = f"Hello {cust.customer_name},\n\n{clean_msg}\n\nRegards,\nBALAJI TRADERS"
+            else:
+                preview_text = f"Hello {cust.customer_name},\n\n{clean_msg}\n\nRegards,\nBALAJI TRADERS"
+
+            if v_status == "OPTED_OUT" or not is_customer_opted_in(cust):
                 msg_status = "SKIPPED"
                 failure_reason = "Excluded: Customer opted out of WhatsApp promotional messages."
-            elif v and v["validation_status"] == "INVALID_PHONE":
+            elif v_status == "INVALID_PHONE" or not is_valid_phone(norm_phone):
                 msg_status = "SKIPPED"
                 failure_reason = f"Excluded: Invalid Indian mobile number ({cust.mobile})."
-            elif v and v["validation_status"] == "DUPLICATE":
+            elif v_status == "DUPLICATE":
                 msg_status = "SKIPPED"
-                failure_reason = f"Excluded: {v['duplicate_reason'] or 'Duplicate phone number'}."
-            elif not is_valid_phone(norm_phone):
-                msg_status = "SKIPPED"
-                failure_reason = f"Excluded: Invalid Indian mobile number ({cust.mobile})."
+                failure_reason = f"Excluded: {dup_reason or 'Duplicate phone number'}."
             elif norm_phone in seen_valid_phones:
                 msg_status = "SKIPPED"
                 failure_reason = f"Excluded: Duplicate phone number ({norm_phone}) already queued in this campaign."
@@ -307,19 +575,27 @@ class CampaignService:
                 seen_valid_phones.add(norm_phone)
                 msg_status = "QUEUED"
                 failure_reason = None
+                queued_count += 1
 
             db.add(WhatsAppMessage(
                 customer_id=cust.id,
+                customer_name_snapshot=cust.customer_name,
                 phone_number=norm_phone or str(cust.mobile or ""),
                 message_type="PROMOTION",
-                batch_day=day,
-                template_id=template.id if template else None,
+                batch_day=day if eff_mode == "BATCH" else cust.batch_day,
+                category_name=category_label,
+                template_id=selected_tmpl.id if selected_tmpl else None,
                 campaign_id=campaign.id,
                 content_preview=preview_text,
                 status=msg_status,
                 failure_reason=failure_reason,
                 scheduled_at=now,
+                sent_by_user_id=user.id,
             ))
+
+        if queued_count == 0 and eff_mode != "BATCH":
+            db.rollback()
+            raise ValueError("No eligible opted-in recipients with valid phone numbers were selected to send.")
 
         db.flush()
         recompute_campaign_counts(db, campaign)
@@ -331,7 +607,9 @@ class CampaignService:
             entity_type="Campaign",
             entity_id=str(campaign.id),
             details={
+                "targeting_mode": eff_mode,
                 "batch_day": day,
+                "category_name": category_label,
                 "target_count": campaign.target_count,
                 "has_image": bool(media_obj),
                 "week_key": week_key,
@@ -394,7 +672,15 @@ class CampaignService:
                 return {"success": True, "mode": "worker", "queued": len(queued_msgs)}
 
             template_name = campaign.template_name or cfg["text_template_name"]
-            template_lang = cfg["template_language"]
+            template_obj = (
+                db.query(MessageTemplate).filter(MessageTemplate.id == campaign.template_id).first()
+                if campaign.template_id
+                else db.query(MessageTemplate).filter(MessageTemplate.template_name == template_name).first()
+            )
+            template_lang = (template_obj.language if template_obj and template_obj.language else cfg["template_language"]) or "en"
+            t_params_cfg = campaign.template_params if isinstance(campaign.template_params, dict) else {}
+            explicit_params = t_params_cfg.get("params")
+            header_image_url = t_params_cfg.get("header_image_url")
 
             # Upload image media once per campaign if attached
             if campaign.media_id and not campaign.meta_media_id:
@@ -407,13 +693,15 @@ class CampaignService:
                     )
                     if not up_res["success"]:
                         err_reason = up_res.get("failure_reason") or "Failed to upload image to Meta Media API"
+                        fail_ts = datetime.datetime.utcnow()
                         for m in queued_msgs:
                             m.status = "FAILED"
+                            m.failed_at = fail_ts
                             m.failure_reason = err_reason
                             m.api_response_raw = up_res.get("raw_response")
                         campaign.error_summary = err_reason
                         campaign.status = "FAILED"
-                        campaign.completed_at = datetime.datetime.utcnow()
+                        campaign.completed_at = fail_ts
                         recompute_campaign_counts(db, campaign)
                         db.commit()
                         return {"success": False, "message": err_reason}
@@ -423,7 +711,6 @@ class CampaignService:
 
             # Controlled parallel chunks of 15 with 200ms pause between chunks
             chunk_size = 15
-            clean_msg_param = sanitize_template_param(campaign.message_text or "")
 
             for i in range(0, len(queued_msgs), chunk_size):
                 chunk = queued_msgs[i:i + chunk_size]
@@ -433,23 +720,36 @@ class CampaignService:
                 for msg in chunk:
                     msg.status = "SENDING"
                     msg.sent_at = now
-                    cust_name = msg.customer.customer_name if msg.customer else "Customer"
-                    components = []
-                    if campaign.meta_media_id:
+                    cust_name = (
+                        (msg.customer.customer_name if msg.customer else None)
+                        or msg.customer_name_snapshot
+                        or "Customer"
+                    )
+                    if template_obj:
+                        components = validate_and_build_template_components(
+                            template=template_obj,
+                            recipient_name=cust_name,
+                            message_text=campaign.message_text or "",
+                            explicit_params=explicit_params,
+                            header_media_id=campaign.meta_media_id,
+                            header_image_url=header_image_url,
+                        )
+                    else:
+                        components = []
+                        if campaign.meta_media_id:
+                            components.append({
+                                "type": "header",
+                                "parameters": [
+                                    {"type": "image", "image": {"id": campaign.meta_media_id}}
+                                ]
+                            })
                         components.append({
-                            "type": "header",
+                            "type": "body",
                             "parameters": [
-                                {"type": "image", "image": {"id": campaign.meta_media_id}}
+                                {"type": "text", "text": sanitize_template_param(cust_name)},
+                                {"type": "text", "text": sanitize_template_param(campaign.message_text or "")},
                             ]
                         })
-                    components.append({
-                        "type": "body",
-                        "parameters": [
-                            # The approved re_engagement template currently has
-                            # exactly one body variable: {{1}} (customer name).
-                            {"type": "text", "text": sanitize_template_param(cust_name)},
-                        ]
-                    })
                     payloads.append({
                         "phone": msg.phone_number,
                         "template_name": template_name,
@@ -461,6 +761,7 @@ class CampaignService:
 
                 results = await dispatch_provider_batch(provider, payloads, concurrency=15)
 
+                res_ts = datetime.datetime.utcnow()
                 for msg, res in zip(chunk, results):
                     msg.api_response_raw = res.get("raw_response")
                     if res["success"]:
@@ -471,6 +772,7 @@ class CampaignService:
                         msg.failure_reason = None
                     else:
                         msg.status = "FAILED"
+                        msg.failed_at = res_ts
                         msg.error_code = res.get("error_code")
                         msg.failure_reason = res.get("failure_reason", "WhatsApp API dispatch error")
 

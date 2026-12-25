@@ -43,12 +43,22 @@ class Customer(Base):
     customer_code = Column(String(100), unique=True, index=True, nullable=False)
     customer_name = Column(String(255), nullable=False, index=True)
     ledger_name = Column(String(255), nullable=True)
+    business_name = Column(String(255), nullable=True)
+    city = Column(String(120), nullable=True)
     mobile = Column(String(100), nullable=False, index=True)
     normalized_phone = Column(String(50), nullable=False, index=True)
     address = Column(Text, nullable=True)
     email = Column(String(255), nullable=True)
+    notes = Column(Text, nullable=True)
     whatsapp_opt_in = Column(Boolean, default=True)
     opt_out = Column(Boolean, default=False)
+    marketing_opt_in = Column(Boolean, default=True)
+    opt_in_source = Column(String(100), nullable=True)
+    opt_in_timestamp = Column(DateTime, nullable=True)
+    last_contact_at = Column(DateTime, nullable=True)
+    created_by_role = Column(String(50), nullable=True, index=True)
+    created_by_user_id = Column(Integer, nullable=True)
+    whatsapp_profile_name = Column(String(255), nullable=True)
     status = Column(String(50), default="ACTIVE")
     batch_day = Column(String(20), nullable=True, index=True)  # MONDAY..SATURDAY or UNASSIGNED
     batch_position = Column(Integer, nullable=True, index=True)  # 1..150 within day batch
@@ -57,6 +67,47 @@ class Customer(Base):
 
     invoices = relationship("Invoice", back_populates="customer", cascade="all, delete-orphan")
     messages = relationship("WhatsAppMessage", back_populates="customer")
+    category_links = relationship(
+        "CustomerCategoryLink",
+        back_populates="customer",
+        cascade="all, delete-orphan",
+    )
+
+
+class CustomerCategory(Base):
+    __tablename__ = "customer_categories"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(150), unique=True, index=True, nullable=False)
+    slug = Column(String(150), unique=True, index=True, nullable=False)
+    description = Column(Text, nullable=True)
+    color = Column(String(40), default="blue", nullable=False)
+    is_default = Column(Boolean, default=False, nullable=False)
+    created_by_role = Column(String(50), nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow)
+
+    customer_links = relationship(
+        "CustomerCategoryLink",
+        back_populates="category",
+        cascade="all, delete-orphan",
+    )
+
+
+class CustomerCategoryLink(Base):
+    __tablename__ = "customer_category_links"
+    __table_args__ = (
+        UniqueConstraint("customer_id", "category_id", name="uq_customer_category_link"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    customer_id = Column(Integer, ForeignKey("customers.id", ondelete="CASCADE"), nullable=False, index=True)
+    category_id = Column(Integer, ForeignKey("customer_categories.id", ondelete="CASCADE"), nullable=False, index=True)
+    assigned_by_role = Column(String(50), nullable=True)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+    customer = relationship("Customer", back_populates="category_links")
+    category = relationship("CustomerCategory", back_populates="customer_links")
 
 
 class Invoice(Base):
@@ -113,6 +164,7 @@ class MessageTemplate(Base):
     body_text = Column(Text, nullable=False)
     footer_text = Column(String(255), nullable=True)
     variables = Column(JSON, default=list)
+    components_json = Column(JSON, nullable=True)
     approval_status = Column(String(50), default="PENDING")  # APPROVED, PENDING, REJECTED
     is_active = Column(Boolean, default=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
@@ -153,6 +205,10 @@ class Campaign(Base):
     week_key = Column(String(20), nullable=True, index=True)  # e.g. 2026-W49
     idempotency_key = Column(String(64), unique=True, nullable=True, index=True)
     audience_type = Column(String(50), default="BATCH")
+    targeting_mode = Column(String(30), default="BATCH")  # CATEGORY, ALL_OPTED_IN, BATCH
+    category_ids = Column(JSON, nullable=True)
+    category_name = Column(String(255), nullable=True)
+    template_params = Column(JSON, nullable=True)
     target_count = Column(Integer, default=0)
     excluded_count = Column(Integer, default=0)
     submitted_count = Column(Integer, default=0)
@@ -218,9 +274,18 @@ class WhatsAppMessage(Base):
         index=True
     )
 
+    conversation_id = Column(
+        Integer,
+        ForeignKey("conversations.id"),
+        nullable=True,
+        index=True
+    )
+
+    customer_name_snapshot = Column(String(255), nullable=True)
     phone_number = Column(String(50), nullable=False)
-    message_type = Column(String(50), default="PROMOTION")
+    message_type = Column(String(50), default="PROMOTION")  # PROMOTION, INBOX_REPLY, INBOX_TEMPLATE, TEST
     batch_day = Column(String(20), nullable=True, index=True)
+    category_name = Column(String(255), nullable=True)
 
     template_id = Column(
         Integer,
@@ -261,6 +326,8 @@ class WhatsAppMessage(Base):
     sent_at = Column(DateTime, nullable=True)
     delivered_at = Column(DateTime, nullable=True)
     read_at = Column(DateTime, nullable=True)
+    failed_at = Column(DateTime, nullable=True)
+    sent_by_user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
 
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
     updated_at = Column(
@@ -362,3 +429,55 @@ class SystemSetting(Base):
     value = Column(Text, nullable=False)
     description = Column(String(255), nullable=True)
     updated_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow)
+
+
+class Conversation(Base):
+    __tablename__ = "conversations"
+
+    id = Column(Integer, primary_key=True, index=True)
+    customer_id = Column(Integer, ForeignKey("customers.id", ondelete="SET NULL"), nullable=True, index=True)
+    phone_number = Column(String(50), unique=True, index=True, nullable=False)
+    customer_name = Column(String(255), nullable=True)
+    whatsapp_profile_name = Column(String(255), nullable=True)
+    last_message_preview = Column(Text, nullable=True)
+    last_message_type = Column(String(40), nullable=True)
+    last_message_direction = Column(String(20), nullable=True)  # INCOMING | OUTGOING
+    last_message_at = Column(DateTime, nullable=True, index=True)
+    last_incoming_at = Column(DateTime, nullable=True, index=True)
+    last_incoming_meta_ts = Column(Integer, nullable=True)  # Meta Unix epoch seconds of customer's latest incoming message
+    unread_count = Column(Integer, default=0, nullable=False)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow)
+
+    customer = relationship("Customer")
+    incoming_messages = relationship(
+        "InboxMessage",
+        back_populates="conversation",
+        cascade="all, delete-orphan",
+    )
+
+
+class InboxMessage(Base):
+    __tablename__ = "inbox_messages"
+
+    id = Column(Integer, primary_key=True, index=True)
+    conversation_id = Column(Integer, ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False, index=True)
+    customer_id = Column(Integer, ForeignKey("customers.id", ondelete="SET NULL"), nullable=True, index=True)
+    phone_number = Column(String(50), nullable=False, index=True)
+    wamid = Column(String(160), unique=True, index=True, nullable=False)
+    message_type = Column(String(40), default="text", nullable=False)
+    text_body = Column(Text, nullable=True)
+    caption = Column(Text, nullable=True)
+    media_id = Column(String(160), nullable=True)
+    media_mime_type = Column(String(120), nullable=True)
+    media_filename = Column(String(255), nullable=True)
+    media_sha256 = Column(String(128), nullable=True)
+    interactive_payload = Column(JSON, nullable=True)
+    raw_payload = Column(JSON, nullable=True)
+    meta_timestamp = Column(Integer, nullable=False)  # Official Meta Unix seconds timestamp
+    received_at = Column(DateTime, default=datetime.datetime.utcnow)
+    is_read_by_staff = Column(Boolean, default=False, nullable=False)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+    conversation = relationship("Conversation", back_populates="incoming_messages")
+    customer = relationship("Customer")

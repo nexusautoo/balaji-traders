@@ -1,5 +1,5 @@
 import React from 'react';
-import { X, Check, Bell, AlertTriangle, Info } from 'lucide-react';
+import { X, Check, Bell, AlertTriangle, Info, MessageSquare, UserPlus } from 'lucide-react';
 import { SystemNotification } from '../types';
 
 interface NotificationDrawerProps {
@@ -7,6 +7,7 @@ interface NotificationDrawerProps {
   onClose: () => void;
   notifications: SystemNotification[];
   onMarkRead: (id: number) => void;
+  onSelectNotification?: (notification: SystemNotification) => void;
 }
 
 export const NotificationDrawer: React.FC<NotificationDrawerProps> = ({
@@ -14,6 +15,7 @@ export const NotificationDrawer: React.FC<NotificationDrawerProps> = ({
   onClose,
   notifications,
   onMarkRead,
+  onSelectNotification,
 }) => {
   if (!isOpen) return null;
 
@@ -49,18 +51,29 @@ export const NotificationDrawer: React.FC<NotificationDrawerProps> = ({
               notifications.map((n) => (
                 <div
                   key={n.id}
+                  onClick={() => {
+                    if (onSelectNotification) {
+                      onSelectNotification(n);
+                    }
+                  }}
                   className={`relative rounded-xl border p-4 transition ${
+                    onSelectNotification ? 'cursor-pointer hover:border-blue-400' : ''
+                  } ${
                     n.is_read
-                      ? 'border-slate-200 bg-slate-50/50 dark:border-slate-800 dark:bg-slate-900/40 opacity-75'
+                      ? 'border-slate-200 bg-slate-50/50 dark:border-slate-800 dark:bg-slate-900/40 opacity-80'
                       : 'border-blue-200 bg-blue-50/40 dark:border-blue-900/60 dark:bg-blue-950/20'
                   }`}
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="flex items-center gap-2">
-                      {n.category === 'AUTOMATION' ? (
-                        <AlertTriangle className="h-4 w-4 text-amber-500" />
+                      {n.category === 'INBOX' ? (
+                        <MessageSquare className="h-4 w-4 text-emerald-500 shrink-0" />
+                      ) : n.category === 'CUSTOMER_SYNC' ? (
+                        <UserPlus className="h-4 w-4 text-indigo-500 shrink-0" />
+                      ) : n.category === 'AUTOMATION' ? (
+                        <AlertTriangle className="h-4 w-4 text-amber-500 shrink-0" />
                       ) : (
-                        <Info className="h-4 w-4 text-blue-500" />
+                        <Info className="h-4 w-4 text-blue-500 shrink-0" />
                       )}
                       <h4 className="text-sm font-semibold text-slate-900 dark:text-white">
                         {n.title}
@@ -68,7 +81,10 @@ export const NotificationDrawer: React.FC<NotificationDrawerProps> = ({
                     </div>
                     {!n.is_read && (
                       <button
-                        onClick={() => onMarkRead(n.id)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onMarkRead(n.id);
+                        }}
                         title="Mark as read"
                         className="rounded p-1 text-slate-400 hover:text-blue-600 transition dark:hover:text-blue-400"
                       >
@@ -79,14 +95,21 @@ export const NotificationDrawer: React.FC<NotificationDrawerProps> = ({
                   <p className="mt-1 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
                     {n.message}
                   </p>
-                  <div className="mt-2 text-[10px] text-slate-400">
-                    {new Date(n.created_at).toLocaleString('en-IN', {
-                      day: 'numeric',
-                      month: 'short',
-                      year: 'numeric',
-                      hour: '2-digit',
-                      minute: '2-digit',
-                    })}
+                  <div className="mt-2 flex items-center justify-between text-[10px] text-slate-400">
+                    <span>
+                      {new Date(n.created_at).toLocaleString('en-IN', {
+                        day: 'numeric',
+                        month: 'short',
+                        year: 'numeric',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}
+                    </span>
+                    {n.link && (
+                      <span className="font-semibold text-blue-600 dark:text-blue-400">
+                        Open &rarr;
+                      </span>
+                    )}
                   </div>
                 </div>
               ))

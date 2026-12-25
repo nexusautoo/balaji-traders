@@ -13,8 +13,8 @@ from app.init_db import init_database
 from app.services.campaign_service import CampaignService
 
 from app.routers import (
-    auth, batches, campaigns, templates,
-    notifications, settings as app_settings, webhooks, worker
+    auth, batches, campaigns, categories, customers, inbox,
+    notifications, reports, settings as app_settings, templates, webhooks, worker
 )
 
 
@@ -68,6 +68,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-Idempotency-Key"],
+    expose_headers=["Content-Disposition"],
 )
 
 
@@ -83,6 +84,7 @@ async def add_security_headers(request: Request, call_next):
         "script-src 'self' 'unsafe-inline'; "
         "style-src 'self' 'unsafe-inline'; "
         "img-src 'self' data: blob:; "
+        "media-src 'self' data: blob:; "
         "font-src 'self' data:; "
         "connect-src 'self' https://balaji-traders-cr2r.onrender.com; "
         "object-src 'none'; "
@@ -98,10 +100,14 @@ async def global_exception_handler(request: Request, exc: Exception):
         return JSONResponse(status_code=500, content={"detail": "Internal server error"})
     return JSONResponse(status_code=500, content={"detail": "Internal server error"})
 
-# Mount active API routers (manual batch campaign system only)
+# Mount active API routers
 app.include_router(auth.router, prefix=settings.API_V1_STR)
 app.include_router(batches.router, prefix=settings.API_V1_STR)
+app.include_router(categories.router, prefix=settings.API_V1_STR)
+app.include_router(customers.router, prefix=settings.API_V1_STR)
+app.include_router(inbox.router, prefix=settings.API_V1_STR)
 app.include_router(campaigns.router, prefix=settings.API_V1_STR)
+app.include_router(reports.router, prefix=settings.API_V1_STR)
 app.include_router(templates.router, prefix=settings.API_V1_STR)
 app.include_router(notifications.router, prefix=settings.API_V1_STR)
 app.include_router(app_settings.router, prefix=settings.API_V1_STR)

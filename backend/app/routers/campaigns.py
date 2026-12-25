@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session, joinedload
 from app.database import get_db, SessionLocal
 from app.models.models import Campaign, CampaignMedia, WhatsAppMessage, User
 from app.schemas.schemas import (
+    CampaignPreviewRequest,
     CampaignProgressDetailResponse,
     CampaignRecipientReportItem,
     CampaignSummaryResponse,
@@ -42,10 +43,28 @@ def _is_valid_image_signature(data: bytes, ext: str) -> bool:
 @router.get("/readiness")
 def get_campaign_readiness(
     has_image: bool = Query(False),
+    template_name: Optional[str] = Query(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    return check_whatsapp_readiness(db, has_image=has_image)
+    return check_whatsapp_readiness(db, has_image=has_image, template_name=template_name)
+
+
+@router.post("/preview-recipients")
+def preview_campaign_recipients(
+    req: CampaignPreviewRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_super_admin),
+):
+    try:
+        return CampaignService.preview_campaign_recipients(
+            db=db,
+            targeting_mode=req.targeting_mode,
+            category_ids=req.category_ids,
+            batch_day=req.batch_day,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.post("/media", response_model=MediaUploadResponse)
@@ -158,6 +177,14 @@ async def send_manual_campaign(
             campaign_name=req.campaign_name,
             confirm_duplicate_week=req.confirm_duplicate_week,
             idempotency_key=eff_key,
+            targeting_mode=req.targeting_mode,
+            category_ids=req.category_ids,
+            selected_customer_ids=req.selected_customer_ids,
+            excluded_customer_ids=req.excluded_customer_ids,
+            template_id=req.template_id,
+            template_name=req.template_name,
+            template_params=req.template_params,
+            header_image_url=req.header_image_url,
         )
     except DuplicateWeekConfirmationError as dup_err:
         raise HTTPException(
@@ -248,8 +275,8 @@ def get_campaign_progress(
     recipients = [
         CampaignRecipientReportItem(
             id=m.id,
-            customer_id=m.customer_id,
-            customer_name=m.customer.customer_name if m.customer else "Customer",
+            customer_id=m.customer_id or 0,
+            customer_name=m.customer.customer_name if m.customer else (m.customer_name_snapshot or "Customer"),
             original_mobile=m.customer.mobile if m.customer else None,
             phone_number=m.phone_number,
             status=m.status,

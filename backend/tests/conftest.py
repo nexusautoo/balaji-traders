@@ -5,6 +5,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.database import Base, get_db, ensure_schema_migrations
+from app.init_db import seed_default_categories
 from app.main import app
 from app.models.models import User, UserRole, MessageTemplate, SystemSetting
 from app.security.auth import get_password_hash, create_access_token
@@ -78,6 +79,7 @@ def setup_test_db():
     db.add(SystemSetting(key="promo_template_language", value="en"))
 
     db.commit()
+    seed_default_categories(db)
     db.close()
     yield
     Base.metadata.drop_all(bind=engine)

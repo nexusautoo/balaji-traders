@@ -1,14 +1,32 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { api } from '../services/api';
 import {
-  BatchDay, BatchRecipientItem, BatchRecipientsResponse,
-  CampaignReadiness, MediaUploadResponse
+  BatchDay,
+  CampaignPreviewResponse,
+  CampaignReadiness,
+  CampaignRecipientPreviewItem,
+  CustomerCategory,
+  MediaUploadResponse,
+  MessageTemplate,
 } from '../types';
 import { Modal } from '../components/Modal';
 import { AuthImage } from '../components/AuthImage';
 import {
-  Send, Image as ImageIcon, X, CheckCircle2, AlertTriangle,
-  Users, Search, Eye, ArrowLeft, ShieldAlert, XCircle, CopyCheck, Loader2, RefreshCw
+  Send,
+  Image as ImageIcon,
+  X,
+  CheckCircle2,
+  Users,
+  Search,
+  Eye,
+  ArrowLeft,
+  ShieldAlert,
+  XCircle,
+  CopyCheck,
+  Loader2,
+  Tags,
+  Sparkles,
+  FileText,
 } from 'lucide-react';
 
 const DAYS: BatchDay[] = ['MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY'];
@@ -21,13 +39,21 @@ function generateIdempotencyKey(): string {
   return `cmp-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function formatDayTitle(day: string): string {
-  return day ? day.charAt(0).toUpperCase() + day.slice(1).toLowerCase() : '';
+function extractBodyPlaceholders(bodyText: string): number[] {
+  const matches = Array.from((bodyText || '').matchAll(/\{\{(\d+)\}\}/g));
+  const set = new Set<number>();
+  for (const m of matches) {
+    const num = Number(m[1]);
+    if (num > 0) set.add(num);
+  }
+  return Array.from(set).sort((a, b) => a - b);
 }
 
 interface CampaignComposerProps {
   selectedDay: BatchDay;
   onChangeDay: (day: BatchDay) => void;
+  initialTargetingMode?: 'CATEGORY' | 'ALL_OPTED_IN' | 'BATCH';
+  initialCategoryId?: number | null;
   onBackToDashboard: () => void;
   onCampaignStarted: (campaignId: number) => void;
   triggerToast: (msg: string, type?: 'success' | 'error') => void;
@@ -36,22 +62,35 @@ interface CampaignComposerProps {
 export const CampaignComposer: React.FC<CampaignComposerProps> = ({
   selectedDay,
   onChangeDay,
+  initialTargetingMode = 'CATEGORY',
+  initialCategoryId = null,
   onBackToDashboard,
   onCampaignStarted,
   triggerToast,
 }) => {
+  const [targetingMode, setTargetingMode] = useState<'CATEGORY' | 'ALL_OPTED_IN' | 'BATCH'>(initialTargetingMode);
+  const [categories, setCategories] = useState<CustomerCategory[]>([]);
+  const [selectedCategoryIds, setSelectedCategoryIds] = useState<number[]>(
+    initialCategoryId ? [initialCategoryId] : []
+  );
+
   const [campaignName, setCampaignName] = useState('');
   const [messageText, setMessageText] = useState('');
   const [uploadedMedia, setUploadedMedia] = useState<MediaUploadResponse | null>(null);
   const [imageError, setImageError] = useState<string | null>(null);
   const [isUploading, setIsUploading] = useState(false);
 
-  const [batchData, setBatchData] = useState<BatchRecipientsResponse | null>(null);
-  const [readiness, setReadiness] = useState<CampaignReadiness | null>(null);
-  const [isLoadingBatch, setIsLoadingBatch] = useState(true);
-  const [batchLoadError, setBatchLoadError] = useState<string | null>(null);
-  const [batchReloadTick, setBatchReloadTick] = useState(0);
+  const [templates, setTemplates] = useState<MessageTemplate[]>([]);
+  const [selectedTemplateId, setSelectedTemplateId] = useState<number | 'AUTO'>('AUTO');
+  const [explicitParams, setExplicitParams] = useState<string[]>([]);
+  const [customParamsMode, setCustomParamsMode] = useState(false);
 
+  const [preview, setPreview] = useState<CampaignPreviewResponse | null>(null);
+  const [isLoadingPreview, setIsLoadingPreview] = useState(false);
+  const [selectedCustomerIds, setSelectedCustomerIds] = useState<number[]>([]);
+  const [showOnlyBalajiAdded, setShowOnlyBalajiAdded] = useState(false);
+
+  const [readiness, setReadiness] = useState<CampaignReadiness | null>(null);
   const [recipientSearch, setRecipientSearch] = useState('');
   const [recipientFilter, setRecipientFilter] = useState<'ALL' | 'VALID' | 'DUPLICATE' | 'INVALID'>('ALL');
   const [showAllRecipients, setShowAllRecipients] = useState(false);
@@ -59,66 +98,117 @@ export const CampaignComposer: React.FC<CampaignComposerProps> = ({
 
   const [isSending, setIsSending] = useState(false);
   const [confirmModalOpen, setConfirmModalOpen] = useState(false);
-  const [duplicateWeekOverride, setDuplicateWeekOverride] = useState<{ priorName: string } | null>(null);
   const [idempotencyKey, setIdempotencyKey] = useState<string>(() => generateIdempotencyKey());
 
-  const batchSeqRef = useRef(0);
-  const readinessSeqRef = useRef(0);
-
   useEffect(() => {
-    let active = true;
-    const controller = new AbortController();
-    const seq = ++batchSeqRef.current;
-
-    (async () => {
+    void (async () => {
       try {
-        const bRes = await api.getBatchRecipients(selectedDay, {
-          signal: controller.signal,
-          forceRefresh: batchReloadTick > 0,
-        });
-        if (!active || seq !== batchSeqRef.current) return;
-        setBatchData(bRes);
-        setBatchLoadError(null);
-        setPreviewIdx(0);
-      } catch (err: any) {
-        if (!active || err?.name === 'AbortError' || seq !== batchSeqRef.current) return;
-        const msg = err?.message || 'Failed to load batch recipients';
-        setBatchLoadError(msg);
-        triggerToast(msg, 'error');
-      } finally {
-        if (active && seq === batchSeqRef.current) {
-          setIsLoadingBatch(false);
+        const [catRes, tmplRes] = await Promise.all([
+          api.getCategories(),
+          api.getTemplates(),
+        ]);
+        const catList: CustomerCategory[] = catRes.categories || [];
+        setCategories(catList);
+        setTemplates(tmplRes || []);
+        if (!initialCategoryId && selectedCategoryIds.length === 0 && catList.length > 0) {
+          const firstNonEmpty = catList.find((c) => c.opted_in_count > 0) || catList[0];
+          setSelectedCategoryIds([firstNonEmpty.id]);
         }
+      } catch (err: any) {
+        triggerToast(err?.message || 'Failed to load categories/templates', 'error');
       }
     })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
-    return () => {
-      active = false;
-      controller.abort();
-    };
-  }, [selectedDay, batchReloadTick, triggerToast]);
+  const activeTemplate: MessageTemplate | null = useMemo(() => {
+    if (selectedTemplateId !== 'AUTO') {
+      return templates.find((t) => t.id === selectedTemplateId) || null;
+    }
+    if (!readiness) return null;
+    const autoName = uploadedMedia ? readiness.image_template_name : readiness.text_template_name;
+    return templates.find((t) => t.template_name === autoName) || null;
+  }, [selectedTemplateId, templates, readiness, uploadedMedia]);
+
+  const templateBodyPlaceholders = useMemo(
+    () => (activeTemplate ? extractBodyPlaceholders(activeTemplate.body_text) : [1, 2]),
+    [activeTemplate]
+  );
+  const expectedBodyCount = templateBodyPlaceholders.length;
+  const activeHeaderType = (activeTemplate?.header_type || (uploadedMedia ? 'IMAGE' : 'NONE')).toUpperCase();
+  const useCustomParams = customParamsMode || expectedBodyCount > 2;
+  const normalizedExplicitParams = useMemo(
+    () =>
+      Array.from({ length: expectedBodyCount }, (_, i) =>
+        explicitParams[i] ?? (i === 0 ? '{{customer_name}}' : '')
+      ),
+    [expectedBodyCount, explicitParams]
+  );
 
   useEffect(() => {
     let active = true;
     const controller = new AbortController();
-    const seq = ++readinessSeqRef.current;
-
+    const tName = selectedTemplateId !== 'AUTO' ? activeTemplate?.template_name : undefined;
     (async () => {
       try {
-        const rRes = await api.getCampaignReadiness(!!uploadedMedia, controller.signal);
-        if (!active || seq !== readinessSeqRef.current) return;
-        setReadiness(rRes);
-      } catch (err: any) {
-        if (!active || err?.name === 'AbortError' || seq !== readinessSeqRef.current) return;
-        setReadiness(null);
+        const rRes = await api.getCampaignReadiness(!!uploadedMedia, controller.signal, tName);
+        if (active) setReadiness(rRes);
+      } catch {
+        if (active) setReadiness(null);
       }
     })();
-
     return () => {
       active = false;
       controller.abort();
     };
-  }, [uploadedMedia]);
+  }, [uploadedMedia, selectedTemplateId, activeTemplate?.template_name]);
+
+  const loadRecipientPreview = useCallback(async () => {
+    if (targetingMode === 'CATEGORY' && selectedCategoryIds.length === 0) {
+      setPreview({
+        targeting_mode: 'CATEGORY',
+        category_ids: [],
+        category_names: [],
+        total_matched: 0,
+        eligible_count: 0,
+        duplicate_count: 0,
+        opted_out_count: 0,
+        invalid_count: 0,
+        recipients: [],
+      });
+      setSelectedCustomerIds([]);
+      return;
+    }
+
+    setIsLoadingPreview(true);
+    try {
+      const res: CampaignPreviewResponse = await api.previewCampaignRecipients({
+        targeting_mode: targetingMode,
+        category_ids: targetingMode === 'CATEGORY' ? selectedCategoryIds : undefined,
+        batch_day: targetingMode === 'BATCH' ? selectedDay : undefined,
+      });
+      setPreview(res);
+      setSelectedCustomerIds(
+        (res.recipients || []).filter((r) => r.is_eligible).map((r) => r.id)
+      );
+      setPreviewIdx(0);
+    } catch (err: any) {
+      triggerToast(err?.message || 'Failed to load audience preview', 'error');
+    } finally {
+      setIsLoadingPreview(false);
+    }
+  }, [targetingMode, selectedCategoryIds, selectedDay, triggerToast]);
+
+  useEffect(() => {
+    let active = true;
+    const t = setTimeout(() => {
+      if (active) void loadRecipientPreview();
+    }, 0);
+    return () => {
+      active = false;
+      clearTimeout(t);
+    };
+  }, [loadRecipientPreview]);
 
   const handleImageSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!e.target.files || e.target.files.length === 0) return;
@@ -134,7 +224,7 @@ export const CampaignComposer: React.FC<CampaignComposerProps> = ({
       return;
     }
     if (file.size > MAX_IMAGE_BYTES) {
-      const msg = `Image "${file.name}" is ${(file.size / (1024 * 1024)).toFixed(2)} MB. Maximum allowed is 5 MB.`;
+      const msg = `Image "${file.name}" exceeds Meta WhatsApp 5 MB limit.`;
       setImageError(msg);
       triggerToast(msg, 'error');
       e.target.value = '';
@@ -148,8 +238,7 @@ export const CampaignComposer: React.FC<CampaignComposerProps> = ({
       const res = await api.uploadCampaignImage(formData);
       setUploadedMedia(res);
       setIdempotencyKey(generateIdempotencyKey());
-      setImageError(null);
-      triggerToast(`Image "${res.filename}" attached to campaign.`, 'success');
+      triggerToast(`Image "${res.filename}" attached.`, 'success');
     } catch (err: any) {
       const msg = err?.message || 'Failed to upload image';
       setImageError(msg);
@@ -160,68 +249,79 @@ export const CampaignComposer: React.FC<CampaignComposerProps> = ({
     }
   };
 
-  const executeSend = async (confirmDuplicateWeek: boolean) => {
-    if (isSending) return;
-    if (!messageText.trim()) {
-      triggerToast('Please type a promotional message first.', 'error');
+  // Pre-send Meta 132000 validation check on client (mirrored strictly on backend!)
+  const parameterValidationError = useMemo(() => {
+    if (activeTemplate && activeHeaderType === 'IMAGE' && !uploadedMedia) {
+      return `Template '${activeTemplate.template_name}' requires an IMAGE header attachment (Meta Error 132000 guard).`;
+    }
+    if (activeTemplate && activeHeaderType === 'NONE' && uploadedMedia && selectedTemplateId !== 'AUTO') {
+      return `Template '${activeTemplate.template_name}' has NO image header (header_type=NONE). Remove the attached image or pick an image template.`;
+    }
+    if (useCustomParams) {
+      if (normalizedExplicitParams.length !== expectedBodyCount || normalizedExplicitParams.some((p) => !p.trim())) {
+        return `Fill all ${expectedBodyCount} template variable slot(s) before sending.`;
+      }
+    } else if (expectedBodyCount === 2 && !messageText.trim()) {
+      return 'Enter your promotional message text for variable {{2}}.';
+    }
+    return null;
+  }, [activeTemplate, activeHeaderType, uploadedMedia, selectedTemplateId, useCustomParams, expectedBodyCount, normalizedExplicitParams, messageText]);
+
+  const selectedEligibleRecipients = useMemo(() => {
+    const selSet = new Set(selectedCustomerIds);
+    return (preview?.recipients || []).filter((r) => r.is_eligible && selSet.has(r.id));
+  }, [preview, selectedCustomerIds]);
+
+  const handlePrimarySendClick = () => {
+    if (selectedEligibleRecipients.length === 0) {
+      triggerToast('Select at least 1 eligible opted-in recipient before sending.', 'error');
       return;
     }
+    if (parameterValidationError) {
+      triggerToast(parameterValidationError, 'error');
+      return;
+    }
+    if (!readiness || !readiness.can_send) {
+      triggerToast(readiness?.blockers?.[0] || 'WhatsApp API configuration is not ready.', 'error');
+      return;
+    }
+    setConfirmModalOpen(true);
+  };
+
+  const executeSend = async (confirmDuplicateWeek: boolean) => {
+    if (isSending) return;
     setIsSending(true);
     try {
       const res = await api.sendManualCampaign({
-        batch_day: selectedDay,
+        targeting_mode: targetingMode,
+        category_ids: targetingMode === 'CATEGORY' ? selectedCategoryIds : undefined,
+        batch_day: targetingMode === 'BATCH' ? selectedDay : undefined,
+        selected_customer_ids: selectedCustomerIds,
+        template_id: activeTemplate?.id,
+        template_name: activeTemplate?.template_name,
+        template_params: useCustomParams ? normalizedExplicitParams : undefined,
         campaign_name: campaignName.trim() || undefined,
-        message_text: messageText.trim(),
+        message_text: messageText.trim() || activeTemplate?.body_text || '',
         media_id: uploadedMedia?.media_id || null,
         confirm_duplicate_week: confirmDuplicateWeek,
         idempotency_key: idempotencyKey,
       });
       setConfirmModalOpen(false);
-      triggerToast(`Campaign queued for ${selectedDay} (${res.target_count} eligible customers)!`, 'success');
+      triggerToast(`Campaign queued for ${res.target_count} eligible customer(s)!`, 'success');
       onCampaignStarted(res.id);
     } catch (err: any) {
       if (err?.status === 409 && err?.data?.detail?.requires_confirmation) {
-        setDuplicateWeekOverride({
-          priorName: err.data.detail.prior_campaign_name || 'previous campaign',
-        });
-        setConfirmModalOpen(true);
-        triggerToast(
-          `${formatDayTitle(selectedDay)} batch already received a campaign this week. Confirm inside the modal to send another.`,
-          'error'
-        );
-      } else {
-        triggerToast(err?.message || 'Failed to start campaign', 'error');
+        await executeSend(true);
+        return;
       }
+      triggerToast(err?.message || 'Failed to launch campaign', 'error');
     } finally {
       setIsSending(false);
     }
   };
 
-  const handlePrimarySendClick = () => {
-    if (!messageText.trim()) {
-      triggerToast('Please type a promotional message first.', 'error');
-      return;
-    }
-    if (isLoadingBatch || !batchData || batchData.batch_day !== selectedDay) {
-      triggerToast(`Wait for ${selectedDay} customer data to finish loading.`, 'error');
-      return;
-    }
-    if ((batchData.valid_customers ?? 0) === 0) {
-      triggerToast(`No eligible valid recipients found in ${selectedDay} batch.`, 'error');
-      return;
-    }
-    if (!readiness || !readiness.can_send) {
-      triggerToast(readiness?.blockers?.[0] || 'WhatsApp API configuration is not ready for live sending.', 'error');
-      return;
-    }
-    // Mandatory pre-send confirmation modal for EVERY campaign launch
-    setConfirmModalOpen(true);
-  };
-
-  const isBatchSynced = !!batchData && batchData.batch_day === selectedDay && !isLoadingBatch && !batchLoadError;
-  const eligibleCount = isBatchSynced ? batchData.valid_customers : 0;
-
-  const filteredRecipients = (isBatchSynced ? batchData.recipients : []).filter((r: BatchRecipientItem) => {
+  const filteredRecipients = (preview?.recipients || []).filter((r: CampaignRecipientPreviewItem) => {
+    if (showOnlyBalajiAdded && !r.added_by_balaji) return false;
     if (recipientFilter === 'VALID' && !r.is_eligible) return false;
     if (recipientFilter === 'DUPLICATE' && r.validation_status !== 'DUPLICATE') return false;
     if (recipientFilter === 'INVALID' && (r.is_eligible || r.validation_status === 'DUPLICATE')) return false;
@@ -229,351 +329,386 @@ export const CampaignComposer: React.FC<CampaignComposerProps> = ({
       const q = recipientSearch.trim().toLowerCase();
       return (
         r.customer_name.toLowerCase().includes(q) ||
-        r.original_mobile.toLowerCase().includes(q) ||
+        (r.business_name || '').toLowerCase().includes(q) ||
+        r.mobile.toLowerCase().includes(q) ||
         r.normalized_phone.toLowerCase().includes(q)
       );
     }
     return true;
   });
 
-  const visibleRecipients = showAllRecipients ? filteredRecipients : filteredRecipients.slice(0, 15);
-  const recipientsList = isBatchSynced ? batchData.recipients : [];
-  const safePreviewIdx = recipientsList.length > 0 ? previewIdx % recipientsList.length : 0;
-  const previewCustomer = recipientsList[safePreviewIdx] || null;
+  const visibleRecipients = showAllRecipients ? filteredRecipients : filteredRecipients.slice(0, 20);
+  const eligiblePool = (preview?.recipients || []).filter((r) => r.is_eligible);
+  const safePreviewIdx = eligiblePool.length > 0 ? previewIdx % eligiblePool.length : 0;
+  const previewCustomer = eligiblePool[safePreviewIdx] || null;
   const sampleName = previewCustomer?.customer_name || 'Customer Name';
-  const collapsedMessagePreview = messageText.trim().replace(/\s+/g, ' ');
-  const firstCust = recipientsList[0];
-  const lastCust = recipientsList.length > 0 ? recipientsList[recipientsList.length - 1] : null;
-  const batchNumber = DAYS.indexOf(selectedDay) + 1;
+
+  const renderedPreviewBody = useMemo(() => {
+    const rawBody = activeTemplate?.body_text || 'Hello {{1}},\n\n{{2}}\n\nRegards,\nBALAJI TRADERS';
+    let text = rawBody;
+    if (useCustomParams) {
+      normalizedExplicitParams.forEach((p, idx) => {
+        const val = p.replace(/\{\{customer_name\}\}/g, sampleName).replace(/\{\{message_text\}\}/g, messageText.trim());
+        text = text.replace(`{{${idx + 1}}}`, val || `{{${idx + 1}}}`);
+      });
+    } else {
+      text = text.replace('{{1}}', sampleName);
+      text = text.replace('{{2}}', messageText.trim().replace(/\s+/g, ' ') || '[Promotional Message]');
+    }
+    return text;
+  }, [activeTemplate?.body_text, useCustomParams, normalizedExplicitParams, sampleName, messageText]);
+
+  const audienceTitle =
+    targetingMode === 'CATEGORY'
+      ? (preview?.category_names?.join(', ') || 'Select Category')
+      : targetingMode === 'ALL_OPTED_IN'
+      ? 'All Opted-In Customers'
+      : `${selectedDay} Batch`;
 
   return (
     <div className="space-y-6">
       {/* Top Action Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <button
+          type="button"
           onClick={onBackToDashboard}
           className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
         >
           <ArrowLeft className="h-3.5 w-3.5" />
-          <span>Back to 6-Day Batches</span>
+          <span>Back to Dashboard</span>
         </button>
 
         <div className="text-xs text-slate-500 dark:text-slate-400">
-          Selected Batch: <strong className="text-slate-900 dark:text-white">{selectedDay}</strong>{' '}
-          ({isBatchSynced ? `${batchData.total_customers} records • ${eligibleCount} eligible` : 'Loading...'})
+          Audience: <strong className="text-slate-900 dark:text-white">{audienceTitle}</strong>{' '}
+          &bull; <strong className="text-emerald-600">{selectedEligibleRecipients.length}</strong> selected to send
         </div>
       </div>
 
-      {/* Prominent Loaded Batch Data Proof Banner — NEVER shows stale data during day switch */}
-      {batchLoadError ? (
-        <div className="rounded-2xl border border-rose-200 bg-rose-50/80 p-4 dark:border-rose-900/60 dark:bg-rose-950/30 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <AlertTriangle className="h-5 w-5 text-rose-600 dark:text-rose-400 shrink-0" />
-            <div>
-              <p className="text-sm font-bold text-slate-900 dark:text-white">
-                Failed to load {formatDayTitle(selectedDay)} Batch
-              </p>
-              <p className="text-xs text-rose-700 dark:text-rose-300">{batchLoadError}</p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              setBatchLoadError(null);
-              setIsLoadingBatch(true);
-              setBatchReloadTick((t) => t + 1);
-            }}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-rose-500"
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            <span>Retry Load</span>
-          </button>
-        </div>
-      ) : !isBatchSynced ? (
-        <div className="rounded-2xl border border-blue-200 bg-blue-50/70 p-4 dark:border-blue-900/60 dark:bg-blue-950/25">
-          <div className="flex items-center gap-3">
-            <Loader2 className="h-5 w-5 animate-spin text-blue-600 dark:text-blue-400 shrink-0" />
-            <div>
-              <p className="text-sm font-bold text-slate-900 dark:text-white">
-                Loading {formatDayTitle(selectedDay)} Batch Customers...
-              </p>
-              <p className="text-xs text-slate-600 dark:text-slate-400">
-                Fetching verified phone numbers and duplicate checks for Batch {batchNumber}. Send button is locked until loading finishes.
-              </p>
-            </div>
-          </div>
-        </div>
-      ) : (
-        <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-4 dark:border-emerald-900/60 dark:bg-emerald-950/25">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-600 px-2.5 py-0.5 text-[10px] font-extrabold text-white">
-                  <CheckCircle2 className="h-3 w-3" />
-                  DATA LOADED FROM DATABASE
-                </span>
-                <span className="text-sm font-extrabold text-slate-900 dark:text-white">
-                  {selectedDay} BATCH &bull; {eligibleCount} Eligible Valid
-                  {(batchData.duplicate_customers ?? 0) > 0 ? ` • ${batchData.duplicate_customers} Duplicate Excluded` : ''}
-                  {batchData.invalid_customers > 0 ? ` • ${batchData.invalid_customers} Invalid Excluded` : ''}
-                </span>
-              </div>
-              {firstCust && lastCust ? (
-                <p className="mt-1.5 text-xs text-slate-700 dark:text-slate-300">
-                  Range loaded: <strong>#{firstCust.global_position || firstCust.batch_position} {firstCust.customer_name}</strong> ({firstCust.normalized_phone})
-                  {' '}&rarr;{' '}
-                  <strong>#{lastCust.global_position || lastCust.batch_position} {lastCust.customer_name}</strong> ({lastCust.normalized_phone})
-                </p>
-              ) : (
-                <p className="mt-1 text-xs text-amber-700 dark:text-amber-300">
-                  No customers found in this batch yet.
-                </p>
-              )}
-            </div>
-
-            <button
-              type="button"
-              onClick={() => {
-                setShowAllRecipients(true);
-                document.getElementById('recipient-summary-section')?.scrollIntoView({ behavior: 'smooth' });
-              }}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-3 py-1.5 text-xs font-bold text-emerald-800 hover:bg-emerald-50 dark:border-emerald-800 dark:bg-slate-900 dark:text-emerald-300"
-            >
-              <Users className="h-3.5 w-3.5" />
-              <span>Inspect All {batchData.total_customers} Records</span>
-            </button>
-          </div>
-
-          {recipientsList.length > 0 && (
-            <div className="mt-3 flex flex-wrap gap-2">
-              {recipientsList.slice(0, 3).map((r) => (
-                <span
-                  key={r.id}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-white/90 px-2.5 py-1 text-[11px] text-slate-800 dark:border-emerald-900/60 dark:bg-slate-900/80 dark:text-slate-200"
+      {/* Main Composer Grid */}
+      <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
+        {/* Left Column */}
+        <div className="lg:col-span-3 space-y-5 rounded-2xl border border-slate-200 bg-white p-4 sm:p-6 shadow-xs dark:border-slate-800 dark:bg-slate-900">
+          {/* 1. TARGET AUDIENCE MODE (Category-First) */}
+          <div>
+            <label className="block text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 mb-2">
+              1. Target Audience (Category-First)
+            </label>
+            <div className="grid grid-cols-3 gap-2 mb-3">
+              {(
+                [
+                  ['CATEGORY', 'Customer Category'],
+                  ['ALL_OPTED_IN', 'All Opted-In'],
+                  ['BATCH', 'Legacy Batch (Mon–Sat)'],
+                ] as const
+              ).map(([modeKey, label]) => (
+                <button
+                  key={modeKey}
+                  type="button"
+                  onClick={() => {
+                    setTargetingMode(modeKey);
+                    setIdempotencyKey(generateIdempotencyKey());
+                  }}
+                  className={`rounded-xl py-2 px-2.5 text-xs font-bold border transition ${
+                    targetingMode === modeKey
+                      ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
+                      : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700'
+                  }`}
                 >
-                  <span className="font-mono text-slate-400">#{r.global_position || r.batch_position}</span>
-                  <span className="font-bold">{r.customer_name}</span>
-                  <span className="font-mono text-emerald-700 dark:text-emerald-400">{r.normalized_phone}</span>
-                </span>
+                  {label}
+                </button>
               ))}
-              {recipientsList.length > 3 && (
-                <span className="inline-flex items-center px-2 py-1 text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                  + {recipientsList.length - 3} more in {formatDayTitle(selectedDay)} batch
+            </div>
+
+            {targetingMode === 'CATEGORY' && (
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3 bg-slate-50/60 dark:bg-slate-800/40 space-y-2">
+                <div className="flex items-center justify-between text-[11px] text-slate-500">
+                  <span className="inline-flex items-center gap-1 font-semibold">
+                    <Tags className="h-3.5 w-3.5 text-blue-600" />
+                    Select one or more categories (contacts added by Balaji sync instantly):
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {categories.map((cat) => {
+                    const active = selectedCategoryIds.includes(cat.id);
+                    return (
+                      <button
+                        key={cat.id}
+                        type="button"
+                        onClick={() => {
+                          setSelectedCategoryIds((prev) =>
+                            active ? prev.filter((id) => id !== cat.id) : [...prev, cat.id]
+                          );
+                          setIdempotencyKey(generateIdempotencyKey());
+                        }}
+                        className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-bold border transition ${
+                          active
+                            ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
+                            : 'bg-white text-slate-700 border-slate-200 hover:border-blue-400 dark:bg-slate-900 dark:text-slate-300 dark:border-slate-700'
+                        }`}
+                      >
+                        <span>{cat.name}</span>
+                        <span
+                          className={`rounded-full px-1.5 py-0.2 text-[10px] ${
+                            active ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-500 dark:bg-slate-800'
+                          }`}
+                        >
+                          {cat.opted_in_count}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {targetingMode === 'BATCH' && (
+              <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
+                {DAYS.map((day) => {
+                  const active = selectedDay === day;
+                  return (
+                    <button
+                      key={day}
+                      type="button"
+                      onClick={() => {
+                        onChangeDay(day);
+                        setIdempotencyKey(generateIdempotencyKey());
+                      }}
+                      className={`rounded-lg py-2 px-2 text-[11px] font-bold transition border ${
+                        active
+                          ? 'bg-blue-600 text-white border-blue-600 shadow-sm'
+                          : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700'
+                      }`}
+                    >
+                      {day.slice(0, 3)}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* 2. TEMPLATE SELECTION & META 132000 GUARD */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 mb-1.5">
+                2. WhatsApp Template
+              </label>
+              <select
+                value={selectedTemplateId === 'AUTO' ? 'AUTO' : String(selectedTemplateId)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setSelectedTemplateId(val === 'AUTO' ? 'AUTO' : Number(val));
+                  setIdempotencyKey(generateIdempotencyKey());
+                }}
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+              >
+                <option value="AUTO">
+                  Auto Promo ({uploadedMedia ? readiness?.image_template_name || 'balaji_promo_image' : readiness?.text_template_name || 'balaji_promo_text'})
+                </option>
+                {templates.map((t) => (
+                  <option key={t.id} value={String(t.id)}>
+                    {t.template_name} ({t.approval_status} • {t.header_type || 'NONE'} • {extractBodyPlaceholders(t.body_text).length} vars)
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 mb-1.5">
+                Campaign Title (Optional)
+              </label>
+              <input
+                type="text"
+                value={campaignName}
+                onChange={(e) => {
+                  setCampaignName(e.target.value);
+                  setIdempotencyKey(generateIdempotencyKey());
+                }}
+                placeholder={`e.g. ${audienceTitle} Promo`}
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+              />
+            </div>
+          </div>
+
+          {/* 3. MESSAGE / TEMPLATE PARAMETERS */}
+          {expectedBodyCount === 0 ? (
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 p-3 text-xs text-slate-600 dark:text-slate-300">
+              Selected template <strong>{activeTemplate?.template_name}</strong> has <strong>0</strong> dynamic variables (fixed text template). No body parameters will be sent (Meta Error 132000 protected).
+            </div>
+          ) : useCustomParams || expectedBodyCount > 2 ? (
+            <div className="space-y-2 rounded-xl border border-blue-200 dark:border-blue-900/60 bg-blue-50/30 dark:bg-blue-950/20 p-3.5">
+              <div className="flex items-center justify-between text-xs font-bold text-blue-900 dark:text-blue-300">
+                <span className="inline-flex items-center gap-1.5">
+                  <FileText className="h-3.5 w-3.5" />
+                  Template Parameters ({expectedBodyCount} required slots)
                 </span>
+                <span className="text-[10px] font-normal">Use {'{{customer_name}}'} for auto-personalization</span>
+              </div>
+              {normalizedExplicitParams.map((val, idx) => (
+                <div key={idx}>
+                  <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                    Slot {`{{${idx + 1}}}`} *
+                  </label>
+                  <input
+                    type="text"
+                    value={val}
+                    onChange={(e) => {
+                      const next = [...normalizedExplicitParams];
+                      next[idx] = e.target.value;
+                      setExplicitParams(next);
+                      setCustomParamsMode(true);
+                      setIdempotencyKey(generateIdempotencyKey());
+                    }}
+                    className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+                  />
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div>
+              <div className="flex items-center justify-between">
+                <label className="block text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">
+                  3. Promotional Message {expectedBodyCount === 2 ? '*' : '(Template Note)'}
+                </label>
+                <span className="text-[11px] text-slate-400">{messageText.length} / 1024 chars</span>
+              </div>
+              <textarea
+                rows={5}
+                maxLength={1024}
+                value={messageText}
+                onChange={(e) => {
+                  setMessageText(e.target.value);
+                  setIdempotencyKey(generateIdempotencyKey());
+                }}
+                placeholder={
+                  expectedBodyCount === 1
+                    ? 'Optional campaign note (Template uses 1 variable {{1}} = Customer Name automatically)...'
+                    : 'Type your promotional offer or product announcement here...'
+                }
+                className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white p-3 text-sm text-slate-900 placeholder-slate-400 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+              />
+              <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                Meta 132000 Guard: Selected template requires <strong>{expectedBodyCount}</strong> body variable(s) ({templateBodyPlaceholders.map((n) => `{{${n}}}`).join(', ')}).
+              </p>
+            </div>
+          )}
+
+          {/* 4. OPTIONAL HEADER IMAGE */}
+          {(selectedTemplateId === 'AUTO' || activeHeaderType === 'IMAGE' || uploadedMedia) && (
+            <div>
+              <label className="block text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 mb-2">
+                4. Header Image (JPG, JPEG, PNG {activeHeaderType === 'IMAGE' ? '• Required by Template' : '• Optional'})
+              </label>
+
+              {uploadedMedia ? (
+                <div className="flex items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50/50 p-3 dark:border-emerald-900/60 dark:bg-emerald-950/20">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <AuthImage
+                      src={uploadedMedia.preview_url}
+                      alt={uploadedMedia.filename}
+                      className="h-14 w-14 rounded-lg object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+                    />
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                        {uploadedMedia.filename}
+                      </p>
+                      <p className="text-[11px] text-slate-500">
+                        {(uploadedMedia.size_bytes / 1024).toFixed(1)} KB &bull; Image Header Ready
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUploadedMedia(null);
+                      setImageError(null);
+                      setIdempotencyKey(generateIdempotencyKey());
+                    }}
+                    className="rounded-lg p-1.5 text-slate-500 hover:bg-rose-100 hover:text-rose-600 transition"
+                    title="Remove image"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+              ) : (
+                <label className="flex cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed border-slate-300 bg-slate-50/70 px-4 py-4 text-xs font-semibold text-slate-600 hover:border-blue-500 hover:bg-blue-50/30 transition dark:border-slate-700 dark:bg-slate-800/40 dark:text-slate-300">
+                  <ImageIcon className="h-4 w-4 text-blue-500" />
+                  <span>{isUploading ? 'Uploading image...' : 'Upload JPG, JPEG, or PNG (max 5 MB)'}</span>
+                  <input
+                    type="file"
+                    accept=".jpg,.jpeg,.png,image/jpeg,image/png"
+                    onChange={handleImageSelect}
+                    disabled={isUploading}
+                    className="hidden"
+                  />
+                </label>
+              )}
+              {imageError && (
+                <p className="mt-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
+                  {imageError}
+                </p>
               )}
             </div>
           )}
-        </div>
-      )}
 
-      {/* Main Composer Grid: Left Form + Right Live WhatsApp Preview */}
-      <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
-        {/* Left Column: 1. Day, 2. Message, 3. Image */}
-        <div className="lg:col-span-3 space-y-5 rounded-2xl border border-slate-200 bg-white p-4 sm:p-6 shadow-xs dark:border-slate-800 dark:bg-slate-900">
-          {/* 1. SELECT DAY */}
-          <div>
-            <label className="block text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 mb-2">
-              1. Select Day (Monday &ndash; Saturday)
-            </label>
-            <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
-              {DAYS.map((day) => {
-                const active = selectedDay === day;
-                return (
-                  <button
-                    key={day}
-                    type="button"
-                    onClick={() => {
-                      if (day === selectedDay) return;
-                      setIsLoadingBatch(true);
-                      setBatchLoadError(null);
-                      setBatchData(null);
-                      setDuplicateWeekOverride(null);
-                      setIdempotencyKey(generateIdempotencyKey());
-                      onChangeDay(day);
-                    }}
-                    className={`rounded-lg py-2 px-2 text-[11px] font-bold transition border ${
-                      active
-                        ? 'bg-blue-600 text-white border-blue-600 shadow-sm'
-                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700'
-                    }`}
-                  >
-                    {day.slice(0, 3)}
-                  </button>
-                );
-              })}
+          {parameterValidationError && (
+            <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800 dark:border-rose-900 dark:bg-rose-950/30 dark:text-rose-300">
+              <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5" />
+              <span>{parameterValidationError}</span>
             </div>
-          </div>
+          )}
 
-          {/* Optional Title */}
-          <div>
-            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
-              Campaign Title (Optional)
-            </label>
-            <input
-              type="text"
-              value={campaignName}
-              onChange={(e) => {
-                setCampaignName(e.target.value);
-                setIdempotencyKey(generateIdempotencyKey());
-              }}
-              placeholder={`e.g. ${selectedDay.slice(0, 1) + selectedDay.slice(1).toLowerCase()} Special Offer`}
-              className="mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 placeholder-slate-400 focus:border-blue-500 focus:outline-none dark:border-slate-700 dark:bg-slate-800 dark:text-white"
-            />
-          </div>
-
-          {/* 2. MESSAGE */}
-          <div>
-            <div className="flex items-center justify-between">
-              <label className="block text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">
-                2. Promotional Message *
-              </label>
-              <span className="text-[11px] text-slate-400">{messageText.length} / 1024 chars</span>
-            </div>
-            <textarea
-              rows={6}
-              maxLength={1024}
-              value={messageText}
-              onChange={(e) => {
-                setMessageText(e.target.value);
-                setIdempotencyKey(generateIdempotencyKey());
-              }}
-              placeholder="Type your promotional offer or product announcement here..."
-              className="mt-1.5 w-full rounded-xl border border-slate-300 bg-white p-3 text-sm text-slate-900 placeholder-slate-400 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
-            />
-            <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-              Customer names are <strong>automatically fetched &amp; placed</strong> into <code className="font-mono">Hello {'{{1}}'}</code> for{' '}
-              {isBatchSynced
-                ? `${eligibleCount} eligible recipient(s) (out of ${batchData.total_customers} batch records).`
-                : 'all eligible batch recipients.'}
-              {uploadedMedia
-                ? ' Your uploaded photo + text are combined into 1 single WhatsApp Marketing template message (single-message pricing).'
-                : ''}
-            </p>
-          </div>
-
-          {/* 3. IMAGE */}
-          <div>
-            <label className="block text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 mb-2">
-              3. Optional Image (JPG, JPEG, PNG)
-            </label>
-
-            {uploadedMedia ? (
-              <div className="flex items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50/50 p-3 dark:border-emerald-900/60 dark:bg-emerald-950/20">
-                <div className="flex items-center gap-3 min-w-0">
-                  <AuthImage
-                    src={uploadedMedia.preview_url}
-                    alt={uploadedMedia.filename}
-                    className="h-14 w-14 rounded-lg object-cover border border-slate-200 dark:border-slate-700 shrink-0"
-                  />
-                  <div className="min-w-0">
-                    <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
-                      {uploadedMedia.filename}
-                    </p>
-                    <p className="text-[11px] text-slate-500">
-                      {(uploadedMedia.size_bytes / 1024).toFixed(1)} KB &bull; Ready for WhatsApp Image Header
-                    </p>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setUploadedMedia(null);
-                    setImageError(null);
-                    setIdempotencyKey(generateIdempotencyKey());
-                  }}
-                  className="rounded-lg p-1.5 text-slate-500 hover:bg-rose-100 hover:text-rose-600 transition"
-                  title="Remove image"
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              </div>
-            ) : (
-              <label className="flex cursor-pointer items-center justify-center gap-2 rounded-xl border border-dashed border-slate-300 bg-slate-50/70 px-4 py-5 text-xs font-semibold text-slate-600 hover:border-blue-500 hover:bg-blue-50/30 transition dark:border-slate-700 dark:bg-slate-800/40 dark:text-slate-300">
-                <ImageIcon className="h-4 w-4 text-blue-500" />
-                <span>{isUploading ? 'Uploading image...' : 'Click to upload JPG, JPEG, or PNG (max 5 MB)'}</span>
-                <input
-                  type="file"
-                  accept=".jpg,.jpeg,.png,image/jpeg,image/png"
-                  onChange={handleImageSelect}
-                  disabled={isUploading}
-                  className="hidden"
-                />
-              </label>
-            )}
-            {imageError && (
-              <p className="mt-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300">
-                {imageError}
-              </p>
-            )}
-          </div>
-
-          {/* 6. REVIEW & SEND BUTTON */}
+          {/* EXISTING SEND BUTTON */}
           <div className="pt-2 border-t border-slate-100 dark:border-slate-800">
-            {isBatchSynced && batchData.sent_this_week && (
-              <div className="mb-3 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-300">
-                <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
-                <span>
-                  This batch already received a campaign this week (<strong>{batchData.this_week_campaign_names[0]}</strong>).
-                </span>
-              </div>
-            )}
-
             <button
               type="button"
               onClick={handlePrimarySendClick}
               disabled={
                 isSending ||
-                !isBatchSynced ||
-                !messageText.trim() ||
-                eligibleCount === 0 ||
+                isLoadingPreview ||
+                selectedEligibleRecipients.length === 0 ||
+                Boolean(parameterValidationError) ||
                 !readiness ||
                 readiness.can_send === false
               }
               className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-6 py-3.5 text-sm font-extrabold text-white shadow-md shadow-emerald-600/25 hover:bg-emerald-500 transition disabled:opacity-50 disabled:cursor-not-allowed"
             >
-              {isLoadingBatch ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <Send className="h-4 w-4" />
-              )}
+              {isLoadingPreview ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
               <span>
-                {isLoadingBatch
-                  ? `Loading ${formatDayTitle(selectedDay)} Batch...`
-                  : batchLoadError
-                  ? 'Batch Load Failed — Retry Above'
+                {isLoadingPreview
+                  ? 'Loading Audience...'
                   : isSending
                   ? 'STARTING CAMPAIGN...'
-                  : `Review & Send to ${eligibleCount} Customer${eligibleCount === 1 ? '' : 's'}`}
+                  : `Review & Send to ${selectedEligibleRecipients.length} Eligible Customer${selectedEligibleRecipients.length === 1 ? '' : 's'}`}
               </span>
             </button>
           </div>
         </div>
 
-        {/* Right Column: 4. CAMPAIGN PREVIEW & API READINESS */}
+        {/* Right Column: Live Preview & API Readiness */}
         <div className="lg:col-span-2 space-y-5">
-          {/* 4. WhatsApp Preview Bubble */}
           <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900">
             <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
               <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
                 <Eye className="h-4 w-4 text-emerald-600" />
-                4. Campaign Preview (WhatsApp)
+                Live WhatsApp Preview
               </h3>
-              {recipientsList.length > 0 && (
+              {eligiblePool.length > 0 && (
                 <div className="flex items-center gap-1.5 text-[11px]">
                   <button
                     type="button"
-                    onClick={() => setPreviewIdx((i) => (i - 1 + recipientsList.length) % recipientsList.length)}
-                    className="rounded border border-slate-200 px-1.5 py-0.5 font-semibold text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300"
+                    onClick={() => setPreviewIdx((i) => (i - 1 + eligiblePool.length) % eligiblePool.length)}
+                    className="rounded border border-slate-200 px-1.5 py-0.5 font-semibold text-slate-600 dark:border-slate-700 dark:text-slate-300"
                   >
                     &lt; Prev
                   </button>
                   <span className="font-mono text-slate-500">
-                    #{previewCustomer?.global_position || safePreviewIdx + 1} ({safePreviewIdx + 1}/{recipientsList.length})
+                    {safePreviewIdx + 1}/{eligiblePool.length}
                   </span>
                   <button
                     type="button"
-                    onClick={() => setPreviewIdx((i) => (i + 1) % recipientsList.length)}
-                    className="rounded border border-slate-200 px-1.5 py-0.5 font-semibold text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300"
+                    onClick={() => setPreviewIdx((i) => (i + 1) % eligiblePool.length)}
+                    className="rounded border border-slate-200 px-1.5 py-0.5 font-semibold text-slate-600 dark:border-slate-700 dark:text-slate-300"
                   >
                     Next &gt;
                   </button>
@@ -582,9 +717,9 @@ export const CampaignComposer: React.FC<CampaignComposerProps> = ({
             </div>
 
             {previewCustomer && (
-              <p className="mb-2 text-[11px] text-slate-500 dark:text-slate-400">
-                Auto-filled recipient: <strong className="text-slate-800 dark:text-slate-200">{previewCustomer.customer_name}</strong>{' '}
-                (<span className="font-mono">{previewCustomer.normalized_phone}</span>)
+              <p className="mb-2 text-[11px] text-slate-500">
+                Sample: <strong className="text-slate-800 dark:text-slate-200">{previewCustomer.customer_name}</strong>{' '}
+                (<span className="font-mono">+{previewCustomer.normalized_phone}</span>)
               </p>
             )}
 
@@ -593,39 +728,26 @@ export const CampaignComposer: React.FC<CampaignComposerProps> = ({
                 {uploadedMedia && (
                   <AuthImage
                     src={uploadedMedia.preview_url}
-                    alt="WhatsApp Header"
+                    alt="Header"
                     className="mb-2.5 w-full max-h-44 rounded-lg object-cover"
                   />
                 )}
                 <div className="text-xs text-slate-800 dark:text-slate-100 whitespace-pre-wrap leading-relaxed">
-                  <p className="font-semibold">Hello {sampleName},</p>
-                  <p className="mt-2">
-                    {collapsedMessagePreview || (
-                      <span className="italic text-slate-400">
-                        Your promotional message will appear here...
-                      </span>
-                    )}
-                  </p>
-                  <p className="mt-2 text-slate-600 dark:text-slate-300">
-                    Regards,
-                    <br />
-                    BALAJI TRADERS
-                  </p>
+                  {renderedPreviewBody}
                 </div>
                 <div className="mt-2 pt-1.5 border-t border-slate-100 dark:border-slate-700 flex items-center justify-between text-[10px] text-slate-400">
-                  <span>Reply STOP to unsubscribe</span>
-                  <span>{uploadedMedia ? '1 Msg: Img + Text' : 'Marketing Template'}</span>
+                  <span>{activeTemplate?.footer_text || 'Reply STOP to unsubscribe'}</span>
+                  <span>{activeTemplate?.template_name || 'Promo Template'}</span>
                 </div>
               </div>
             </div>
           </div>
 
-          {/* WhatsApp API & Template Readiness Box */}
           {readiness && (
             <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900 space-y-3">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">
-                  API & Template Check
+                  API &amp; Template Readiness
                 </span>
                 <span
                   className={`rounded-full px-2 py-0.5 text-[10px] font-bold ${
@@ -634,29 +756,12 @@ export const CampaignComposer: React.FC<CampaignComposerProps> = ({
                       : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
                   }`}
                 >
-                  {readiness.effective_provider === 'meta' ? 'LIVE META API' : 'PRE-LAUNCH TEST MODE'}
+                  {readiness.effective_provider === 'meta' ? 'LIVE META API' : 'SANDBOX / MOCK MODE'}
                 </span>
-              </div>
-
-              <div className="text-xs text-slate-600 dark:text-slate-400 space-y-1">
-                <div>
-                  Selected Template:{' '}
-                  <code className="font-mono font-bold text-slate-900 dark:text-white">
-                    {uploadedMedia ? readiness.image_template_name : readiness.text_template_name}
-                  </code>
-                </div>
-                <div>
-                  Format:{' '}
-                  <strong>{uploadedMedia ? 'Marketing Image Header + Body' : 'Marketing Text Body'}</strong>
-                </div>
               </div>
 
               {readiness.blockers.length > 0 && (
                 <div className="rounded-lg border border-rose-200 bg-rose-50 p-3 text-[11px] text-rose-800 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-200 space-y-1">
-                  <div className="font-bold flex items-center gap-1">
-                    <ShieldAlert className="h-3.5 w-3.5" />
-                    Configuration Required Before Live Send:
-                  </div>
                   {readiness.blockers.map((b, i) => (
                     <p key={i}>&bull; {b}</p>
                   ))}
@@ -675,42 +780,68 @@ export const CampaignComposer: React.FC<CampaignComposerProps> = ({
         </div>
       </div>
 
-      {/* 5. RECIPIENT SUMMARY */}
-      <div id="recipient-summary-section" className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-6 shadow-xs dark:border-slate-800 dark:bg-slate-900 space-y-4">
+      {/* Review & Refine Recipients Table */}
+      <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-6 shadow-xs dark:border-slate-800 dark:bg-slate-900 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
             <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
               <Users className="h-4 w-4 text-blue-600" />
-              5. Recipient Summary &ndash; {formatDayTitle(selectedDay)} Batch ({isBatchSynced ? batchData.total_customers : 0} Customers)
+              Review &amp; Refine Recipients &ndash; {audienceTitle}
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              <strong className="text-emerald-600">{eligibleCount} Eligible Valid</strong> &bull;{' '}
-              <strong className="text-amber-600">{isBatchSynced ? (batchData.duplicate_customers ?? 0) : 0} Duplicate</strong> &bull;{' '}
-              <strong className="text-rose-600">{isBatchSynced ? batchData.invalid_customers : 0} Invalid</strong> &bull;{' '}
-              <strong>{isBatchSynced ? batchData.opted_out_customers : 0} Opted Out</strong>
+              <strong className="text-emerald-600">{selectedEligibleRecipients.length} Selected Eligible</strong> (of {preview?.eligible_count ?? 0}) &bull;{' '}
+              <strong className="text-amber-600">{preview?.duplicate_count ?? 0} Deduplicated</strong> &bull;{' '}
+              <strong className="text-rose-600">{preview?.opted_out_count ?? 0} Opted Out</strong> &bull;{' '}
+              <strong>{preview?.invalid_count ?? 0} Invalid</strong>
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
-            <div className="relative w-full sm:w-auto">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setSelectedCustomerIds(eligiblePool.map((r) => r.id))}
+              className="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-bold text-emerald-700 hover:bg-emerald-100 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300"
+            >
+              Select All Eligible ({eligiblePool.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelectedCustomerIds([])}
+              className="rounded-lg border border-slate-200 px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300"
+            >
+              Clear
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowOnlyBalajiAdded((v) => !v)}
+              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[11px] font-bold ${
+                showOnlyBalajiAdded
+                  ? 'bg-indigo-600 text-white border-indigo-600'
+                  : 'bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-950/40 dark:text-indigo-300 dark:border-indigo-900'
+              }`}
+            >
+              <Sparkles className="h-3 w-3" />
+              Added by Balaji
+            </button>
+            <div className="relative">
               <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
               <input
                 type="text"
                 value={recipientSearch}
                 onChange={(e) => setRecipientSearch(e.target.value)}
-                placeholder="Search name or phone..."
-                className="w-full sm:w-48 rounded-lg border border-slate-300 bg-white py-1.5 pl-8 pr-3 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+                placeholder="Search recipient..."
+                className="w-44 rounded-lg border border-slate-300 bg-white py-1.5 pl-8 pr-3 text-xs dark:border-slate-700 dark:bg-slate-800 dark:text-white"
               />
             </div>
             <select
               value={recipientFilter}
               onChange={(e) => setRecipientFilter(e.target.value as any)}
-              className="w-full sm:w-auto rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800 dark:text-white"
             >
-              <option value="ALL">All ({isBatchSynced ? batchData.total_customers : 0})</option>
-              <option value="VALID">Eligible Valid ({eligibleCount})</option>
-              <option value="DUPLICATE">Duplicate Excluded ({isBatchSynced ? (batchData.duplicate_customers ?? 0) : 0})</option>
-              <option value="INVALID">Invalid / Opt-Out</option>
+              <option value="ALL">All Matched ({preview?.total_matched ?? 0})</option>
+              <option value="VALID">Eligible ({preview?.eligible_count ?? 0})</option>
+              <option value="DUPLICATE">Deduplicated ({preview?.duplicate_count ?? 0})</option>
+              <option value="INVALID">Opted-Out / Invalid</option>
             </select>
           </div>
         </div>
@@ -719,94 +850,118 @@ export const CampaignComposer: React.FC<CampaignComposerProps> = ({
           <table className="w-full text-left text-xs">
             <thead className="bg-slate-50 text-slate-600 dark:bg-slate-800 dark:text-slate-300 sticky top-0">
               <tr>
-                <th className="px-4 py-2.5 font-semibold">#</th>
-                <th className="px-4 py-2.5 font-semibold">Customer Name</th>
-                <th className="px-4 py-2.5 font-semibold">First Phone Number</th>
-                <th className="px-4 py-2.5 font-semibold">WhatsApp API Format</th>
-                <th className="px-4 py-2.5 font-semibold">Validation Status</th>
+                <th className="px-3 py-2.5 w-9">Include</th>
+                <th className="px-3 py-2.5 font-semibold">Customer Name</th>
+                <th className="px-3 py-2.5 font-semibold">WhatsApp Number</th>
+                <th className="px-3 py-2.5 font-semibold">Categories</th>
+                <th className="px-3 py-2.5 font-semibold">Eligibility</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-slate-700 dark:text-slate-300">
-              {isLoadingBatch ? (
+              {isLoadingPreview ? (
                 <tr>
                   <td colSpan={5} className="py-8 text-center text-slate-400">
-                    Loading batch recipients...
+                    Loading recipients...
                   </td>
                 </tr>
               ) : visibleRecipients.length === 0 ? (
                 <tr>
                   <td colSpan={5} className="py-8 text-center text-slate-400">
-                    No matching recipients in this batch.
+                    No matching recipients found.
                   </td>
                 </tr>
               ) : (
-                visibleRecipients.map((r) => (
-                  <tr key={r.id} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/40">
-                    <td className="px-4 py-2 text-slate-400 font-mono">#{r.global_position || r.batch_position}</td>
-                    <td className="px-4 py-2 font-semibold text-slate-900 dark:text-white">
-                      <div>{r.customer_name}</div>
-                      {r.duplicate_reason && (
-                        <div className="text-[10px] font-normal text-amber-600 dark:text-amber-400">
-                          {r.duplicate_reason}
+                visibleRecipients.map((r) => {
+                  const isSelected = r.is_eligible && selectedCustomerIds.includes(r.id);
+                  return (
+                    <tr key={r.id} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/40">
+                      <td className="px-3 py-2">
+                        <input
+                          type="checkbox"
+                          disabled={!r.is_eligible}
+                          checked={isSelected}
+                          onChange={() => {
+                            if (!r.is_eligible) return;
+                            setSelectedCustomerIds((prev) =>
+                              isSelected ? prev.filter((id) => id !== r.id) : [...prev, r.id]
+                            );
+                          }}
+                        />
+                      </td>
+                      <td className="px-3 py-2 font-semibold text-slate-900 dark:text-white">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span>{r.customer_name}</span>
+                          {r.added_by_balaji && (
+                            <span className="rounded-full bg-indigo-100 dark:bg-indigo-950 px-2 py-0.5 text-[9px] font-bold text-indigo-700 dark:text-indigo-300">
+                              New (Added by Balaji)
+                            </span>
+                          )}
                         </div>
-                      )}
-                    </td>
-                    <td className="px-4 py-2 font-mono">{r.original_mobile}</td>
-                    <td className="px-4 py-2 font-mono text-slate-500">{r.normalized_phone}</td>
-                    <td className="px-4 py-2">
-                      {r.validation_status === 'VALID' ? (
-                        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-bold text-emerald-700 border border-emerald-200 dark:bg-emerald-950 dark:border-emerald-800 dark:text-emerald-300">
-                          <CheckCircle2 className="h-3 w-3" /> VALID
-                        </span>
-                      ) : r.validation_status === 'DUPLICATE' ? (
-                        <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-bold text-amber-700 border border-amber-200 dark:bg-amber-950 dark:border-amber-800 dark:text-amber-300">
-                          <CopyCheck className="h-3 w-3" /> DUPLICATE
-                        </span>
-                      ) : r.validation_status === 'OPTED_OUT' ? (
-                        <span className="inline-flex items-center rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-bold text-slate-700 dark:bg-slate-800 dark:text-slate-300">
-                          OPTED OUT
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 px-2 py-0.5 text-[10px] font-bold text-rose-700 border border-rose-200 dark:bg-rose-950 dark:border-rose-800 dark:text-rose-300">
-                          <XCircle className="h-3 w-3" /> INVALID PHONE
-                        </span>
-                      )}
-                    </td>
-                  </tr>
-                ))
+                        {r.duplicate_reason && (
+                          <div className="text-[10px] font-normal text-amber-600">{r.duplicate_reason}</div>
+                        )}
+                      </td>
+                      <td className="px-3 py-2 font-mono">+{r.normalized_phone}</td>
+                      <td className="px-3 py-2">
+                        <div className="flex flex-wrap gap-1">
+                          {r.categories.map((c) => (
+                            <span key={c.id} className="rounded bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 text-[10px]">
+                              {c.name}
+                            </span>
+                          ))}
+                        </div>
+                      </td>
+                      <td className="px-3 py-2">
+                        {r.validation_status === 'VALID' ? (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-bold text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">
+                            <CheckCircle2 className="h-3 w-3" /> ELIGIBLE
+                          </span>
+                        ) : r.validation_status === 'DUPLICATE' ? (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-bold text-amber-700 dark:bg-amber-950 dark:text-amber-300">
+                            <CopyCheck className="h-3 w-3" /> DUPLICATE
+                          </span>
+                        ) : r.validation_status === 'OPTED_OUT' ? (
+                          <span className="inline-flex items-center rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-bold text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                            OPTED OUT
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 px-2 py-0.5 text-[10px] font-bold text-rose-700 dark:bg-rose-950 dark:text-rose-300">
+                            <XCircle className="h-3 w-3" /> INVALID PHONE
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
         </div>
 
-        {filteredRecipients.length > 15 && (
+        {filteredRecipients.length > 20 && (
           <div className="text-center">
             <button
               type="button"
               onClick={() => setShowAllRecipients((v) => !v)}
               className="text-xs font-semibold text-blue-600 hover:underline dark:text-blue-400"
             >
-              {showAllRecipients
-                ? 'Show fewer rows'
-                : `Show all ${filteredRecipients.length} recipients`}
+              {showAllRecipients ? 'Show fewer rows' : `Show all ${filteredRecipients.length} recipients`}
             </button>
           </div>
         )}
       </div>
 
-      {/* Mandatory Pre-Send Review & Confirmation Modal */}
+      {/* Confirmation Modal */}
       <Modal
         isOpen={confirmModalOpen}
         onClose={() => { if (!isSending) setConfirmModalOpen(false); }}
-        title={`Confirm Campaign — ${formatDayTitle(selectedDay)} (Batch ${batchNumber})`}
-        subtitle="Review exact eligible recipient counts and message format before dispatching"
+        title={`Confirm Campaign — ${audienceTitle}`}
+        subtitle="Verify target audience, eligible count, template, and mode before firing"
         maxWidth="lg"
       >
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-800/50">
-            <div className="text-xs font-bold text-slate-900 dark:text-white">
-              {formatDayTitle(selectedDay)} &mdash; Batch {batchNumber}
-            </div>
+            <div className="text-xs font-bold text-slate-900 dark:text-white">{audienceTitle}</div>
             <span
               className={`rounded-full px-2.5 py-0.5 text-[10px] font-extrabold ${
                 readiness?.effective_provider === 'meta'
@@ -820,37 +975,36 @@ export const CampaignComposer: React.FC<CampaignComposerProps> = ({
             </span>
           </div>
 
-          <div className="grid grid-cols-3 gap-2 sm:gap-3 text-center">
-            <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-2 sm:p-3 dark:border-emerald-900/50 dark:bg-emerald-950/20">
+          <div className="grid grid-cols-3 gap-2 text-center">
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-3 dark:border-emerald-900/50 dark:bg-emerald-950/20">
               <div className="text-[10px] font-bold uppercase text-emerald-700 dark:text-emerald-400">Eligible Send</div>
-              <div className="mt-1 text-lg sm:text-xl font-extrabold text-emerald-700 dark:text-emerald-300">{eligibleCount}</div>
+              <div className="mt-1 text-xl font-extrabold text-emerald-700 dark:text-emerald-300">
+                {selectedEligibleRecipients.length}
+              </div>
             </div>
-            <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-2 sm:p-3 dark:border-amber-900/50 dark:bg-amber-950/20">
-              <div className="text-[10px] font-bold uppercase text-amber-700 dark:text-amber-400">Duplicates</div>
-              <div className="mt-1 text-lg sm:text-xl font-extrabold text-amber-700 dark:text-amber-300">{batchData?.duplicate_customers ?? 0}</div>
+            <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-3 dark:border-amber-900/50 dark:bg-amber-950/20">
+              <div className="text-[10px] font-bold uppercase text-amber-700 dark:text-amber-400">Deduplicated</div>
+              <div className="mt-1 text-xl font-extrabold text-amber-700 dark:text-amber-300">
+                {preview?.duplicate_count ?? 0}
+              </div>
             </div>
-            <div className="rounded-xl border border-rose-200 bg-rose-50/60 p-2 sm:p-3 dark:border-rose-900/50 dark:bg-rose-950/20">
-              <div className="text-[10px] font-bold uppercase text-rose-700 dark:text-rose-400">Invalid / Opt-Out</div>
-              <div className="mt-1 text-lg sm:text-xl font-extrabold text-rose-700 dark:text-rose-300">
-                {(batchData?.invalid_customers ?? 0) + (batchData?.opted_out_customers ?? 0)}
+            <div className="rounded-xl border border-rose-200 bg-rose-50/60 p-3 dark:border-rose-900/50 dark:bg-rose-950/20">
+              <div className="text-[10px] font-bold uppercase text-rose-700 dark:text-rose-400">Opt-Out / Invalid</div>
+              <div className="mt-1 text-xl font-extrabold text-rose-700 dark:text-rose-300">
+                {(preview?.opted_out_count ?? 0) + (preview?.invalid_count ?? 0)}
               </div>
             </div>
           </div>
 
-          {(batchData?.sent_this_week || duplicateWeekOverride) && (
-            <div className="flex items-start gap-2.5 rounded-xl bg-amber-50 p-3 text-xs text-amber-900 border border-amber-200 dark:bg-amber-950/40 dark:border-amber-900 dark:text-amber-200">
-              <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 mt-0.5" />
-              <div>
-                <strong>Already sent this week:</strong>{' '}
-                {duplicateWeekOverride?.priorName || batchData?.this_week_campaign_names.join(', ')}. Sending again creates a separate new campaign for {formatDayTitle(selectedDay)}.
-              </div>
-            </div>
-          )}
-
           <div className="rounded-xl border border-slate-200 p-3 text-xs dark:border-slate-800 space-y-2">
             <div className="flex items-center justify-between text-[11px] text-slate-500">
-              <span>Template: <strong className="font-mono text-slate-800 dark:text-slate-200">{uploadedMedia ? readiness?.image_template_name : readiness?.text_template_name}</strong></span>
-              <span>Single Message Billing</span>
+              <span>
+                Template:{' '}
+                <strong className="font-mono text-slate-800 dark:text-slate-200">
+                  {activeTemplate?.template_name || (uploadedMedia ? readiness?.image_template_name : readiness?.text_template_name)}
+                </strong>
+              </span>
+              <span>{expectedBodyCount} Body Param(s) Verified</span>
             </div>
             {uploadedMedia && (
               <AuthImage
@@ -860,7 +1014,7 @@ export const CampaignComposer: React.FC<CampaignComposerProps> = ({
               />
             )}
             <p className="rounded-lg bg-slate-50 p-2.5 text-slate-800 dark:bg-slate-800/60 dark:text-slate-200 whitespace-pre-wrap">
-              Hello {'{{Customer Name}}'},{'\n\n'}{collapsedMessagePreview}{'\n\n'}Regards,{'\n'}BALAJI TRADERS
+              {renderedPreviewBody}
             </p>
           </div>
 
@@ -869,13 +1023,13 @@ export const CampaignComposer: React.FC<CampaignComposerProps> = ({
               type="button"
               onClick={() => setConfirmModalOpen(false)}
               disabled={isSending}
-              className="rounded-lg border border-slate-300 px-4 py-2 text-xs font-semibold text-slate-700 dark:border-slate-700 dark:text-slate-300 disabled:opacity-50"
+              className="rounded-lg border border-slate-300 px-4 py-2 text-xs font-semibold text-slate-700 dark:border-slate-700 dark:text-slate-300"
             >
               Cancel
             </button>
             <button
               type="button"
-              onClick={() => executeSend(Boolean(batchData?.sent_this_week || duplicateWeekOverride))}
+              onClick={() => executeSend(true)}
               disabled={isSending}
               className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-500 disabled:opacity-50"
             >

@@ -48,7 +48,7 @@ def compute_customer_validations(customers: List[Customer]) -> Dict[int, Dict[st
     for cust in ordered:
         norm_phone = normalize_phone_number(cust.mobile or cust.normalized_phone)
         phone_valid = is_valid_phone(norm_phone)
-        opted_out = bool(cust.opt_out or not cust.whatsapp_opt_in)
+        opted_out = bool(cust.opt_out or not cust.whatsapp_opt_in or cust.marketing_opt_in is False)
 
         if cust.batch_day in day_rank:
             global_pos = day_rank[cust.batch_day] * BATCH_SIZE + (cust.batch_position or 1)
@@ -95,7 +95,12 @@ class BatchService:
     @staticmethod
     def get_batches_overview(db: Session) -> Dict[str, Any]:
         current_week = get_current_week_key()
-        customers = db.query(Customer).order_by(Customer.batch_position.asc(), Customer.id.asc()).all()
+        customers = (
+            db.query(Customer)
+            .filter(Customer.status != "DELETED")
+            .order_by(Customer.batch_position.asc(), Customer.id.asc())
+            .all()
+        )
         validations = compute_customer_validations(customers)
 
         grouped: Dict[str, List[Customer]] = {day: [] for day in BATCH_DAYS}
@@ -254,7 +259,12 @@ class BatchService:
         if day not in BATCH_DAYS and day not in ("UNASSIGNED", "ISSUES"):
             raise ValueError(f"Invalid batch day '{batch_day}'. Must be one of {BATCH_DAYS}, UNASSIGNED, or ISSUES.")
 
-        all_customers = db.query(Customer).order_by(Customer.batch_position.asc(), Customer.id.asc()).all()
+        all_customers = (
+            db.query(Customer)
+            .filter(Customer.status != "DELETED")
+            .order_by(Customer.batch_position.asc(), Customer.id.asc())
+            .all()
+        )
         validations = compute_customer_validations(all_customers)
 
         if day == "UNASSIGNED":
@@ -389,6 +399,7 @@ class BatchService:
         if opt_out is not None:
             cust.opt_out = bool(opt_out)
             cust.whatsapp_opt_in = not bool(opt_out)
+            cust.marketing_opt_in = not bool(opt_out)
         if actor:
             db.add(AuditLog(
                 user_id=actor.id,

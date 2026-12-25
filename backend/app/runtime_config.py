@@ -100,7 +100,11 @@ def get_effective_whatsapp_config(db: Optional[Session] = None) -> Dict[str, str
     }
 
 
-def check_whatsapp_readiness(db: Session, has_image: bool = False) -> Dict[str, object]:
+def check_whatsapp_readiness(
+    db: Session,
+    has_image: bool = False,
+    template_name: Optional[str] = None,
+) -> Dict[str, object]:
     """
     Check whether the configured WhatsApp Cloud API & Marketing template setup
     supports sending promotional text / image campaigns safely.
@@ -140,6 +144,12 @@ def check_whatsapp_readiness(db: Session, has_image: bool = False) -> Dict[str, 
     text_approved = bool(text_tmpl and text_tmpl.approval_status == "APPROVED" and text_tmpl.is_active)
     image_approved = bool(image_tmpl and image_tmpl.approval_status == "APPROVED" and image_tmpl.is_active and image_tmpl.header_type == "IMAGE")
 
+    explicit_tmpl = None
+    if template_name:
+        explicit_tmpl = db.query(MessageTemplate).filter(
+            MessageTemplate.template_name == template_name.strip()
+        ).first()
+
     blockers = []
     warnings = []
 
@@ -148,16 +158,23 @@ def check_whatsapp_readiness(db: Session, has_image: bool = False) -> Dict[str, 
             blockers.append("Meta Access Token (WHATSAPP_API_TOKEN) is missing. Add it in WhatsApp & Admin settings or Render environment variables.")
         if not phone_ready:
             blockers.append("WhatsApp Phone Number ID is missing. Add your live Meta Phone Number ID in WhatsApp & Admin settings or Render env.")
-        if not has_image and not text_approved:
-            blockers.append(
-                f"Marketing text template '{cfg['text_template_name']}' is not APPROVED yet. "
-                "Create & approve it in Meta WhatsApp Manager, then click 'Sync Templates from Meta' in WhatsApp & Admin."
-            )
-        if has_image and not image_approved:
-            blockers.append(
-                f"Marketing image-header template '{cfg['image_template_name']}' is not APPROVED with an IMAGE header yet. "
-                "Create & approve it in Meta WhatsApp Manager, then click 'Sync Templates from Meta' in WhatsApp & Admin."
-            )
+        if template_name:
+            if not explicit_tmpl or not explicit_tmpl.is_active or explicit_tmpl.approval_status != "APPROVED":
+                blockers.append(
+                    f"Template '{template_name}' is not APPROVED yet. "
+                    "Approve it in Meta WhatsApp Manager, then click 'Sync Meta Templates' in Settings."
+                )
+        else:
+            if not has_image and not text_approved:
+                blockers.append(
+                    f"Marketing text template '{cfg['text_template_name']}' is not APPROVED yet. "
+                    "Create & approve it in Meta WhatsApp Manager, then click 'Sync Templates from Meta' in WhatsApp & Admin."
+                )
+            if has_image and not image_approved:
+                blockers.append(
+                    f"Marketing image-header template '{cfg['image_template_name']}' is not APPROVED with an IMAGE header yet. "
+                    "Create & approve it in Meta WhatsApp Manager, then click 'Sync Templates from Meta' in WhatsApp & Admin."
+                )
     else:
         if token_ready and phone_ready:
             warnings.append(

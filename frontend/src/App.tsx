@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AuthProvider } from './contexts/AuthContext';
 import { useAuth } from './contexts/useAuth';
 import { Login } from './pages/Login';
@@ -7,9 +7,13 @@ import { PrivacyPolicy } from './pages/PrivacyPolicy';
 import { Sidebar } from './components/Sidebar';
 import { Navbar } from './components/Navbar';
 import { NotificationDrawer } from './components/NotificationDrawer';
-import { BatchDay, SystemNotification } from './types';
+import { BatchDay, ReportStatusTab, SystemNotification } from './types';
 import { api, invalidateBatchCache } from './services/api';
 
+import { DashboardOverview } from './pages/DashboardOverview';
+import { WhatsAppInboxView } from './pages/WhatsAppInboxView';
+import { CustomersManagementView } from './pages/CustomersManagementView';
+import { CategoriesView } from './pages/CategoriesView';
 import { BatchDashboard } from './pages/BatchDashboard';
 import { CampaignComposer } from './pages/CampaignComposer';
 import { CampaignProgressView } from './pages/CampaignProgressView';
@@ -17,6 +21,7 @@ import { CampaignHistoryView } from './pages/CampaignHistoryView';
 import { CustomersView } from './pages/admin/CustomersView';
 import { SettingsView } from './pages/admin/SettingsView';
 import { OwnerAccountView } from './pages/owner/OwnerAccountView';
+import { MessageReportsView } from './pages/MessageReportsView';
 
 interface Toast {
   id: string;
@@ -25,13 +30,17 @@ interface Toast {
 }
 
 const PAGE_TITLES: Record<string, string> = {
-  dashboard: '6-Day Customer Batches',
-  compose:   'Compose & Send Campaign',
-  progress:  'Live Sending Progress & Report',
-  history:   'Campaign History',
-  customers: 'Customer Batch Directory',
-  settings:  'WhatsApp API & Admin Settings',
-  account:   'Account Details',
+  dashboard: 'Dashboard Overview',
+  inbox: 'WhatsApp Inbox',
+  customers: 'Customers Directory',
+  categories: 'Customer Categories',
+  compose: 'Campaigns — Compose & Send',
+  batches: '6-Day Customer Batches (Legacy)',
+  legacy_customers: 'Legacy Batch Directory & Import',
+  progress: 'Live Sending Progress & Report',
+  history: 'Campaign History',
+  reports: 'Message Reports & Exports',
+  settings: 'Settings',
 };
 
 type PublicRoute = 'home' | 'login' | 'privacy';
@@ -45,11 +54,15 @@ function parsePublicRoute(pathname: string): PublicRoute {
 
 function parseRoute(pathname: string): { tab: string; campaignId: number | null } {
   const p = pathname.replace(/\/+$/, '') || '/';
-  if (p === '/compose') return { tab: 'compose', campaignId: null };
-  if (p === '/history') return { tab: 'history', campaignId: null };
+  if (p === '/inbox') return { tab: 'inbox', campaignId: null };
   if (p === '/customers') return { tab: 'customers', campaignId: null };
-  if (p === '/admin' || p === '/settings') return { tab: 'settings', campaignId: null };
-  if (p === '/account') return { tab: 'account', campaignId: null };
+  if (p === '/categories') return { tab: 'categories', campaignId: null };
+  if (p === '/compose') return { tab: 'compose', campaignId: null };
+  if (p === '/batches') return { tab: 'batches', campaignId: null };
+  if (p === '/legacy-batches') return { tab: 'legacy_customers', campaignId: null };
+  if (p === '/history') return { tab: 'history', campaignId: null };
+  if (p === '/reports') return { tab: 'reports', campaignId: null };
+  if (p === '/admin' || p === '/settings' || p === '/account') return { tab: 'settings', campaignId: null };
   const progMatch = p.match(/^\/progress\/(\d+)$/);
   if (progMatch) return { tab: 'progress', campaignId: Number(progMatch[1]) };
   return { tab: 'dashboard', campaignId: null };
@@ -57,13 +70,17 @@ function parseRoute(pathname: string): { tab: string; campaignId: number | null 
 
 function pathForTab(tab: string, campaignId: number | null = null): string {
   switch (tab) {
-    case 'compose':   return '/compose';
-    case 'history':   return '/history';
+    case 'inbox': return '/inbox';
     case 'customers': return '/customers';
-    case 'settings':  return '/admin';
-    case 'account':   return '/account';
-    case 'progress':  return campaignId ? `/progress/${campaignId}` : '/history';
-    default:          return '/dashboard';
+    case 'categories': return '/categories';
+    case 'compose': return '/compose';
+    case 'batches': return '/batches';
+    case 'legacy_customers': return '/legacy-batches';
+    case 'history': return '/history';
+    case 'reports': return '/reports';
+    case 'settings': return '/settings';
+    case 'progress': return campaignId ? `/progress/${campaignId}` : '/history';
+    default: return '/dashboard';
   }
 }
 
@@ -75,21 +92,39 @@ const MainApp: React.FC = () => {
   );
   const [currentTab, setCurrentTab] = useState<string>(initialRoute.tab);
   const [selectedDay, setSelectedDay] = useState<BatchDay>('MONDAY');
+  const [composerMode, setComposerMode] = useState<'CATEGORY' | 'ALL_OPTED_IN' | 'BATCH'>('CATEGORY');
+  const [composerCategoryId, setComposerCategoryId] = useState<number | null>(null);
   const [activeCampaignId, setActiveCampaignId] = useState<number | null>(initialRoute.campaignId);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
+  // Cross-view drilldown filters
+  const [inboxFilter, setInboxFilter] = useState<'all' | 'unread' | 'active_window' | 'expired_window'>('all');
+  const [inboxConversationId, setInboxConversationId] = useState<number | null>(null);
+  const [customersCategoryFilter, setCustomersCategoryFilter] = useState<string>('');
+  const [customersBalajiOnly, setCustomersBalajiOnly] = useState<boolean>(false);
+  const [reportsStatusTab, setReportsStatusTab] = useState<ReportStatusTab>('ALL');
+
   const [notifications, setNotifications] = useState<SystemNotification[]>([]);
+  const [inboxUnreadCount, setInboxUnreadCount] = useState<number>(0);
   const [isNotifOpen, setIsNotifOpen] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
   const [refreshTick, setRefreshTick] = useState(0);
+  const seenNotifIdsRef = useRef<Set<number>>(new Set());
+  const firstPollDoneRef = useRef(false);
 
   const isSuperAdmin = user?.role === 'SUPER_ADMIN';
 
+  const triggerToast = useCallback((message: string, type: 'success' | 'error' = 'success') => {
+    const id = Math.random().toString(36).substring(2, 9);
+    setToasts((prev) => [...prev, { id, message, type }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4500);
+  }, []);
+
   const navigateTo = useCallback((tab: string, campaignId: number | null = null, replace: boolean = false) => {
-    const safeTab =
-      !isSuperAdmin && (tab === 'compose' || tab === 'customers' || tab === 'settings')
-        ? 'dashboard'
-        : tab;
+    const adminOnlyTabs = new Set(['compose', 'batches', 'legacy_customers']);
+    const safeTab = !isSuperAdmin && adminOnlyTabs.has(tab) ? 'dashboard' : tab;
     setCurrentTab(safeTab);
     if (safeTab === 'progress') {
       setActiveCampaignId(campaignId);
@@ -124,7 +159,6 @@ const MainApp: React.FC = () => {
     }
   }, []);
 
-  // Enforce client-side URL route guards & browser back/forward navigation
   useEffect(() => {
     if (isLoading) return;
     if (!isAuthenticated) {
@@ -141,16 +175,7 @@ const MainApp: React.FC = () => {
 
       const onPopState = () => {
         const currentPath = window.location.pathname.replace(/\/+$/, '') || '/';
-        const nextPublic = parsePublicRoute(currentPath);
-        setPublicRoute(nextPublic);
-        const allowed =
-          currentPath === '/' ||
-          currentPath === '/login' ||
-          currentPath === '/privacy-policy' ||
-          currentPath === '/privacy';
-        if (!allowed) {
-          window.history.replaceState(null, '', '/');
-        }
+        setPublicRoute(parsePublicRoute(currentPath));
       };
       window.addEventListener('popstate', onPopState);
       return () => {
@@ -180,29 +205,52 @@ const MainApp: React.FC = () => {
     };
   }, [isAuthenticated, isLoading, navigateTo]);
 
-  const fetchNotifications = useCallback(async () => {
+  const fetchNotificationsAndUnread = useCallback(async () => {
     if (!isAuthenticated) return;
     try {
-      const res = await api.getNotifications();
-      setNotifications(res);
+      const [notifs, unreadRes] = await Promise.all([
+        api.getNotifications(),
+        api.getInboxUnreadCount().catch(() => ({ unread_count: 0 })),
+      ]);
+      setNotifications(notifs);
+      setInboxUnreadCount(unreadRes.unread_count ?? 0);
+
+      // Show real toast when a brand new unread INBOX notification arrives during polling
+      if (firstPollDoneRef.current) {
+        for (const n of notifs) {
+          if (!n.is_read && !seenNotifIdsRef.current.has(n.id) && n.category === 'INBOX') {
+            triggerToast(n.title, 'success');
+          }
+        }
+      }
+      for (const n of notifs) {
+        seenNotifIdsRef.current.add(n.id);
+      }
+      firstPollDoneRef.current = true;
     } catch {
       // Quietly handle transient polling errors
     }
-  }, [isAuthenticated]);
+  }, [isAuthenticated, triggerToast]);
 
   useEffect(() => {
-    if (!isAuthenticated) return;
+    if (!isAuthenticated) {
+      firstPollDoneRef.current = false;
+      seenNotifIdsRef.current.clear();
+      return;
+    }
     const t = setTimeout(() => {
-      void fetchNotifications();
+      void fetchNotificationsAndUnread();
     }, 0);
     const interval = setInterval(() => {
-      void fetchNotifications();
-    }, 20000);
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        void fetchNotificationsAndUnread();
+      }
+    }, 7000);
     return () => {
       clearTimeout(t);
       clearInterval(interval);
     };
-  }, [isAuthenticated, fetchNotifications]);
+  }, [isAuthenticated, fetchNotificationsAndUnread]);
 
   const handleMarkNotifRead = async (id: number) => {
     try {
@@ -215,16 +263,26 @@ const MainApp: React.FC = () => {
     }
   };
 
-  const triggerToast = (message: string, type: 'success' | 'error' = 'success') => {
-    const id = Math.random().toString(36).substring(2, 9);
-    setToasts((prev) => [...prev, { id, message, type }]);
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4500);
+  const handleSelectNotification = (n: SystemNotification) => {
+    if (!n.is_read) {
+      void handleMarkNotifRead(n.id);
+    }
+    setIsNotifOpen(false);
+    if (n.link && n.link.startsWith('/inbox')) {
+      const m = n.link.match(/conversation=(\d+)/);
+      setInboxFilter('all');
+      setInboxConversationId(m ? Number(m[1]) : null);
+      navigateTo('inbox');
+    } else if (n.link && n.link.includes('added_by_balaji=true')) {
+      setCustomersCategoryFilter('');
+      setCustomersBalajiOnly(true);
+      navigateTo('customers');
+    }
   };
 
   const handleSelectDayForCompose = (day: BatchDay) => {
     setSelectedDay(day);
+    setComposerMode('BATCH');
     navigateTo('compose');
   };
 
@@ -255,7 +313,7 @@ const MainApp: React.FC = () => {
       return (
         <CampaignProgressView
           campaignId={activeCampaignId}
-          onBack={() => navigateTo('dashboard')}
+          onBack={() => navigateTo('history')}
           triggerToast={triggerToast}
         />
       );
@@ -264,37 +322,129 @@ const MainApp: React.FC = () => {
     switch (currentTab) {
       case 'dashboard':
         return (
-          <BatchDashboard
-            onSelectDayForCompose={handleSelectDayForCompose}
-            onViewCampaignProgress={handleOpenCampaignProgress}
+          <DashboardOverview
+            onNavigateTab={(tab) => navigateTo(tab)}
+            onOpenInboxFilter={(filter, convId) => {
+              setInboxFilter(filter);
+              setInboxConversationId(convId ?? null);
+              navigateTo('inbox');
+            }}
+            onOpenReportsTab={(statusTab) => {
+              setReportsStatusTab(statusTab);
+              navigateTo('reports');
+            }}
+            onOpenCustomersFilter={(opts) => {
+              setCustomersCategoryFilter('');
+              setCustomersBalajiOnly(Boolean(opts?.addedByBalaji));
+              navigateTo('customers');
+            }}
+            notifications={notifications}
+            onSelectNotification={handleSelectNotification}
+            triggerToast={triggerToast}
+          />
+        );
+      case 'inbox':
+        return (
+          <WhatsAppInboxView
+            key={`${inboxFilter}-${inboxConversationId ?? 'none'}`}
+            initialFilter={inboxFilter}
+            initialConversationId={inboxConversationId}
+            onUnreadCountChange={setInboxUnreadCount}
+            triggerToast={triggerToast}
+          />
+        );
+      case 'customers':
+        return (
+          <CustomersManagementView
+            key={`${customersCategoryFilter}-${customersBalajiOnly}`}
+            initialCategoryFilter={customersCategoryFilter}
+            initialAddedByBalaji={customersBalajiOnly}
+            onOpenConversation={(convId) => {
+              setInboxFilter('all');
+              setInboxConversationId(convId);
+              navigateTo('inbox');
+            }}
+            onOpenLegacyBatches={isSuperAdmin ? () => navigateTo('legacy_customers') : undefined}
+            triggerToast={triggerToast}
+          />
+        );
+      case 'categories':
+        return (
+          <CategoriesView
+            onViewCategoryCustomers={(catFilter) => {
+              setCustomersBalajiOnly(false);
+              setCustomersCategoryFilter(catFilter);
+              navigateTo('customers');
+            }}
+            onLaunchCategoryCampaign={
+              isSuperAdmin
+                ? (catId) => {
+                    setComposerCategoryId(catId);
+                    setComposerMode('CATEGORY');
+                    navigateTo('compose');
+                  }
+                : undefined
+            }
             triggerToast={triggerToast}
           />
         );
       case 'compose':
         return isSuperAdmin ? (
           <CampaignComposer
+            key={`${composerMode}-${composerCategoryId ?? 'none'}`}
             selectedDay={selectedDay}
             onChangeDay={setSelectedDay}
+            initialTargetingMode={composerMode}
+            initialCategoryId={composerCategoryId}
             onBackToDashboard={() => navigateTo('dashboard')}
             onCampaignStarted={handleOpenCampaignProgress}
             triggerToast={triggerToast}
           />
         ) : (
+          <CampaignHistoryView onViewCampaignProgress={handleOpenCampaignProgress} />
+        );
+      case 'batches':
+        return isSuperAdmin ? (
           <BatchDashboard
             onSelectDayForCompose={handleSelectDayForCompose}
             onViewCampaignProgress={handleOpenCampaignProgress}
             triggerToast={triggerToast}
           />
+        ) : (
+          <DashboardOverview
+            onNavigateTab={(tab) => navigateTo(tab)}
+            onOpenInboxFilter={(filter, convId) => {
+              setInboxFilter(filter);
+              setInboxConversationId(convId ?? null);
+              navigateTo('inbox');
+            }}
+            onOpenReportsTab={(statusTab) => {
+              setReportsStatusTab(statusTab);
+              navigateTo('reports');
+            }}
+            onOpenCustomersFilter={(opts) => {
+              setCustomersCategoryFilter('');
+              setCustomersBalajiOnly(Boolean(opts?.addedByBalaji));
+              navigateTo('customers');
+            }}
+            notifications={notifications}
+            onSelectNotification={handleSelectNotification}
+            triggerToast={triggerToast}
+          />
         );
-      case 'history':
-        return <CampaignHistoryView onViewCampaignProgress={handleOpenCampaignProgress} />;
-      case 'customers':
+      case 'legacy_customers':
         return isSuperAdmin ? (
           <CustomersView triggerToast={triggerToast} />
         ) : (
-          <BatchDashboard
-            onSelectDayForCompose={handleSelectDayForCompose}
-            onViewCampaignProgress={handleOpenCampaignProgress}
+          <CustomersManagementView triggerToast={triggerToast} />
+        );
+      case 'history':
+        return <CampaignHistoryView onViewCampaignProgress={handleOpenCampaignProgress} />;
+      case 'reports':
+        return (
+          <MessageReportsView
+            key={reportsStatusTab}
+            initialStatusTab={reportsStatusTab}
             triggerToast={triggerToast}
           />
         );
@@ -302,26 +452,35 @@ const MainApp: React.FC = () => {
         return isSuperAdmin ? (
           <SettingsView triggerToast={triggerToast} />
         ) : (
-          <BatchDashboard
-            onSelectDayForCompose={handleSelectDayForCompose}
-            onViewCampaignProgress={handleOpenCampaignProgress}
-            triggerToast={triggerToast}
-          />
+          <OwnerAccountView triggerToast={triggerToast} />
         );
-      case 'account':
-        return <OwnerAccountView />;
       default:
         return (
-          <BatchDashboard
-            onSelectDayForCompose={handleSelectDayForCompose}
-            onViewCampaignProgress={handleOpenCampaignProgress}
+          <DashboardOverview
+            onNavigateTab={(tab) => navigateTo(tab)}
+            onOpenInboxFilter={(filter, convId) => {
+              setInboxFilter(filter);
+              setInboxConversationId(convId ?? null);
+              navigateTo('inbox');
+            }}
+            onOpenReportsTab={(statusTab) => {
+              setReportsStatusTab(statusTab);
+              navigateTo('reports');
+            }}
+            onOpenCustomersFilter={(opts) => {
+              setCustomersCategoryFilter('');
+              setCustomersBalajiOnly(Boolean(opts?.addedByBalaji));
+              navigateTo('customers');
+            }}
+            notifications={notifications}
+            onSelectNotification={handleSelectNotification}
             triggerToast={triggerToast}
           />
         );
     }
   };
 
-  const pageTitle = PAGE_TITLES[currentTab] || '6-Day Customer Batches';
+  const pageTitle = PAGE_TITLES[currentTab] || 'Dashboard Overview';
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex overflow-x-hidden">
@@ -344,7 +503,20 @@ const MainApp: React.FC = () => {
       {/* Responsive Sidebar + Mobile Drawer */}
       <Sidebar
         currentTab={currentTab}
-        onSelectTab={(tab) => navigateTo(tab)}
+        inboxUnreadCount={inboxUnreadCount}
+        onSelectTab={(tab) => {
+          if (tab === 'compose') {
+            setComposerMode('CATEGORY');
+          }
+          if (tab === 'customers') {
+            setCustomersBalajiOnly(false);
+            setCustomersCategoryFilter('');
+          }
+          if (tab === 'inbox') {
+            setInboxFilter('all');
+          }
+          navigateTo(tab);
+        }}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
       />
@@ -356,7 +528,7 @@ const MainApp: React.FC = () => {
           notifications={notifications}
           onRefresh={() => {
             invalidateBatchCache();
-            void fetchNotifications();
+            void fetchNotificationsAndUnread();
             setRefreshTick((t) => t + 1);
           }}
           onOpenNotifications={() => setIsNotifOpen(true)}
@@ -372,7 +544,7 @@ const MainApp: React.FC = () => {
         <footer className="border-t border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-slate-900/80 px-6 py-3 text-center text-[11px] text-slate-500 dark:text-slate-400">
           &copy; 2026 Powered and Developed by{' '}
           <span className="font-semibold text-slate-700 dark:text-slate-200">Nexus Solutions</span>
-          {' '}&bull; Balaji Traders WhatsApp Campaign System
+          {' '}&bull; Balaji Traders WhatsApp CRM &amp; Campaign Portal
         </footer>
       </div>
 
@@ -381,6 +553,7 @@ const MainApp: React.FC = () => {
         onClose={() => setIsNotifOpen(false)}
         notifications={notifications}
         onMarkRead={handleMarkNotifRead}
+        onSelectNotification={handleSelectNotification}
       />
     </div>
   );

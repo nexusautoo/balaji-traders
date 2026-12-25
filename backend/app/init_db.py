@@ -1,10 +1,65 @@
+import re
 from app.config import settings
 from app.database import engine, Base, SessionLocal, ensure_schema_migrations
 from app.models.models import (
-    User, UserRole, MessageTemplate, SystemSetting, Customer, BATCH_DAYS, BATCH_SIZE
+    User, UserRole, MessageTemplate, SystemSetting, Customer, CustomerCategory, BATCH_DAYS, BATCH_SIZE
 )
 from app.security.auth import get_password_hash
 from app.integrations.whatsapp_provider import normalize_phone_number
+
+
+DEFAULT_CUSTOMER_CATEGORIES = [
+    ("Digital Color Paper", "blue", "Buyers of digital color photographic papers"),
+    ("Fujifilm Processing Chemicals", "emerald", "Customers ordering Fujifilm minilab & processing chemicals"),
+    ("Photographic Paper", "indigo", "General photographic paper buyers"),
+    ("Printing Materials", "violet", "Printing supplies and consumables buyers"),
+    ("Printing Chemicals", "amber", "Offset & commercial printing chemical buyers"),
+    ("Regular Customers", "teal", "Repeat regular accounts"),
+    ("Wholesale Customers", "sky", "High-volume B2B wholesale buyers"),
+    ("Other Products", "slate", "Other trading merchandise buyers"),
+]
+
+
+def _slugify_category(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", (name or "").strip().lower()).strip("-") or "category"
+
+
+def seed_default_categories(db):
+    """
+    Idempotently seed the 8 default Balaji Traders categories on first upgrade
+    without overwriting subsequent user edits or deletions.
+    """
+    already_seeded = db.query(SystemSetting).filter(
+        SystemSetting.key == "default_categories_seeded_v1"
+    ).first()
+    if already_seeded:
+        return
+
+    existing_cats = db.query(CustomerCategory).all()
+    existing_slugs = {c.slug for c in existing_cats}
+    existing_names = {c.name.strip().lower() for c in existing_cats}
+
+    for name, color, desc in DEFAULT_CUSTOMER_CATEGORIES:
+        slug = _slugify_category(name)
+        if slug in existing_slugs or name.strip().lower() in existing_names:
+            continue
+        db.add(CustomerCategory(
+            name=name,
+            slug=slug,
+            description=desc,
+            color=color,
+            is_default=True,
+            created_by_role="system",
+        ))
+        existing_slugs.add(slug)
+        existing_names.add(name.strip().lower())
+
+    db.add(SystemSetting(
+        key="default_categories_seeded_v1",
+        value="true",
+        description="Flag indicating default Balaji Traders customer categories were seeded",
+    ))
+    db.commit()
 
 
 def reconcile_customer_batches(db):
@@ -183,6 +238,9 @@ def init_database():
         batch_stats = reconcile_customer_batches(db)
         if batch_stats["total"] > 0:
             print(f"[INFO] Customers reconciled into weekday batches: {batch_stats}")
+
+        # 6. Idempotently seed default Balaji Traders customer categories
+        seed_default_categories(db)
 
         print("[INFO] Database initialization completed (Manual Campaign Mode).")
     except Exception as e:

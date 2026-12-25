@@ -129,12 +129,26 @@ class MediaUploadResponse(BaseModel):
 
 
 class ManualCampaignSendRequest(BaseModel):
-    batch_day: str
+    batch_day: Optional[str] = None
+    targeting_mode: Optional[str] = None  # CATEGORY, ALL_OPTED_IN, BATCH
+    category_ids: Optional[List[int]] = None
+    selected_customer_ids: Optional[List[int]] = None
+    excluded_customer_ids: Optional[List[int]] = None
+    template_id: Optional[int] = None
+    template_name: Optional[str] = None
+    template_params: Optional[List[str]] = None
+    header_image_url: Optional[str] = None
     campaign_name: Optional[str] = None
-    message_text: str = Field(..., min_length=1, max_length=1024)
+    message_text: str = Field("", max_length=1024)
     media_id: Optional[int] = None
     confirm_duplicate_week: bool = False
     idempotency_key: Optional[str] = Field(None, max_length=64)
+
+
+class CampaignPreviewRequest(BaseModel):
+    targeting_mode: str = "CATEGORY"  # CATEGORY, ALL_OPTED_IN, BATCH
+    category_ids: Optional[List[int]] = None
+    batch_day: Optional[str] = None
 
 
 class CampaignRecipientReportItem(BaseModel):
@@ -159,6 +173,9 @@ class CampaignSummaryResponse(BaseModel):
     id: int
     name: str
     batch_day: str
+    targeting_mode: Optional[str] = None
+    category_ids: List[int] = []
+    category_name: Optional[str] = None
     message_text: str
     template_name: Optional[str] = None
     media_id: Optional[int] = None
@@ -201,6 +218,7 @@ class MessageTemplateResponse(BaseModel):
     body_text: str
     footer_text: Optional[str] = None
     variables: List[str] = []
+    components_json: Optional[Any] = None
     approval_status: str
     is_active: bool
     created_at: datetime
@@ -224,3 +242,67 @@ class NotificationResponse(BaseModel):
     is_read: bool
     link: Optional[str] = None
     created_at: datetime
+
+
+# --- CATEGORY & CUSTOMER CRM SCHEMAS ---
+class CategoryCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=150)
+    description: Optional[str] = Field(None, max_length=500)
+    color: Optional[str] = Field("blue", max_length=40)
+
+
+class CategoryUpdateRequest(BaseModel):
+    name: Optional[str] = Field(None, min_length=1, max_length=150)
+    description: Optional[str] = Field(None, max_length=500)
+    color: Optional[str] = Field(None, max_length=40)
+
+
+class CustomerCreateRequest(BaseModel):
+    customer_name: str = Field(..., min_length=1, max_length=255)
+    mobile: str = Field(..., min_length=6, max_length=50)
+    business_name: Optional[str] = Field(None, max_length=255)
+    city: Optional[str] = Field(None, max_length=120)
+    notes: Optional[str] = Field(None, max_length=2000)
+    category_ids: List[int] = []
+    marketing_opt_in: bool = True
+    opt_in_source: Optional[str] = Field(None, max_length=100)
+
+
+class CustomerUpdateRequest(BaseModel):
+    customer_name: Optional[str] = Field(None, min_length=1, max_length=255)
+    mobile: Optional[str] = Field(None, min_length=6, max_length=50)
+    business_name: Optional[str] = Field(None, max_length=255)
+    city: Optional[str] = Field(None, max_length=120)
+    notes: Optional[str] = Field(None, max_length=2000)
+    category_ids: Optional[List[int]] = None
+    marketing_opt_in: Optional[bool] = None
+    opt_in_source: Optional[str] = Field(None, max_length=100)
+
+
+class BulkAssignCategoriesRequest(BaseModel):
+    category_ids: List[int] = []
+    mode: str = Field("add", pattern="^(add|replace)$")
+    customer_ids: Optional[List[int]] = None
+    batch_day: Optional[str] = None
+    uncategorized_only: bool = False
+
+
+# --- WHATSAPP INBOX SCHEMAS ---
+class InboxReplyRequest(BaseModel):
+    message_text: str = Field(..., min_length=1, max_length=4096)
+
+
+class InboxTemplateSendRequest(BaseModel):
+    template_id: int
+    template_params: Optional[List[str]] = None
+    header_image_url: Optional[str] = None
+    media_id: Optional[int] = None
+    message_text: Optional[str] = None
+
+
+class SimulateIncomingRequest(BaseModel):
+    phone_number: str = Field(..., min_length=8, max_length=30)
+    profile_name: Optional[str] = None
+    message_type: str = "text"
+    message_text: Optional[str] = "Hello, please share latest catalog rates."
+    timestamp_offset_seconds: int = 0

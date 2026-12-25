@@ -18,7 +18,7 @@ def get_templates(
 ):
     cfg = get_effective_whatsapp_config(db)
     query = db.query(MessageTemplate).filter(
-        MessageTemplate.category == "MARKETING",
+        MessageTemplate.category.in_(["MARKETING", "UTILITY"]),
         MessageTemplate.is_active.is_(True),
     )
     if cfg["effective_provider"] == "meta":

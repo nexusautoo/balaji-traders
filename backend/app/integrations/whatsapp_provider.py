@@ -19,6 +19,193 @@ def sanitize_template_param(value: Any) -> str:
     return " ".join(str(value or "").split())
 
 
+class TemplateValidationError(ValueError):
+    """Raised when template components or parameters fail Meta 132000 pre-flight checks."""
+    pass
+
+
+def extract_template_placeholders(text: Optional[str]) -> List[int]:
+    """Return sorted unique positional placeholder indices like [1, 2] from '{{1}} ... {{2}}'."""
+    if not text:
+        return []
+    found = {int(m) for m in re.findall(r"\{\{(\d+)\}\}", str(text)) if m.isdigit() and int(m) > 0}
+    return sorted(found)
+
+
+def get_template_requirements(template: Any) -> Dict[str, Any]:
+    """
+    Inspect a MessageTemplate (or dict) to determine exact header type and body parameter count
+    from Meta components_json when available, or body_text / header_type fallback.
+    """
+    if isinstance(template, dict):
+        header_type = str(template.get("header_type") or "NONE").upper()
+        header_text = template.get("header_text")
+        body_text = template.get("body_text") or ""
+        components_json = template.get("components_json")
+        name = template.get("template_name") or "template"
+    else:
+        header_type = str(getattr(template, "header_type", None) or "NONE").upper()
+        header_text = getattr(template, "header_text", None)
+        body_text = getattr(template, "body_text", None) or ""
+        components_json = getattr(template, "components_json", None)
+        name = getattr(template, "template_name", None) or "template"
+
+    if isinstance(components_json, list):
+        for comp in components_json:
+            if not isinstance(comp, dict):
+                continue
+            ctype = str(comp.get("type") or "").upper()
+            if ctype == "HEADER":
+                fmt = str(comp.get("format") or "NONE").upper()
+                if fmt in ("NONE", "TEXT", "IMAGE", "DOCUMENT", "VIDEO"):
+                    header_type = fmt
+                if comp.get("text"):
+                    header_text = str(comp.get("text"))
+            elif ctype == "BODY" and comp.get("text"):
+                body_text = str(comp.get("text"))
+
+    header_placeholders = extract_template_placeholders(header_text) if header_type == "TEXT" else []
+    body_placeholders = extract_template_placeholders(body_text)
+    expected_body_count = max(body_placeholders) if body_placeholders else 0
+
+    return {
+        "template_name": name,
+        "header_type": header_type,
+        "header_placeholders": header_placeholders,
+        "body_placeholders": body_placeholders,
+        "expected_body_count": expected_body_count,
+        "body_text": body_text,
+    }
+
+
+def validate_and_build_template_components(
+    template: Any,
+    recipient_name: str = "Customer",
+    message_text: Optional[str] = None,
+    explicit_params: Optional[List[str]] = None,
+    header_media_id: Optional[str] = None,
+    header_image_url: Optional[str] = None,
+    header_text_param: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Strictly validate header and body parameter counts BEFORE calling Meta Cloud API
+    so parameter mismatches (Meta Error 132000) fail fast with a descriptive error.
+    """
+    req = get_template_requirements(template)
+    tname = req["template_name"]
+    header_type = req["header_type"]
+    expected_body_count = req["expected_body_count"]
+    body_placeholders = req["body_placeholders"]
+
+    # Validate contiguous placeholders 1..N when placeholders are used
+    if body_placeholders and body_placeholders != list(range(1, expected_body_count + 1)):
+        raise TemplateValidationError(
+            f"Template '{tname}' has non-contiguous body placeholders {body_placeholders}. "
+            "Sync or fix the template definition before sending."
+        )
+
+    components: List[Dict[str, Any]] = []
+
+    # 1. Header validation
+    if header_type == "IMAGE":
+        clean_url = (header_image_url or "").strip()
+        clean_media_id = (header_media_id or "").strip()
+        if clean_media_id:
+            components.append({
+                "type": "header",
+                "parameters": [{"type": "image", "image": {"id": clean_media_id}}],
+            })
+        elif clean_url:
+            if not (clean_url.startswith("https://") or clean_url.startswith("http://")):
+                raise TemplateValidationError(
+                    f"Template '{tname}' requires a valid image URL (https://...) or uploaded image media_id."
+                )
+            components.append({
+                "type": "header",
+                "parameters": [{"type": "image", "image": {"link": clean_url}}],
+            })
+        else:
+            raise TemplateValidationError(
+                f"Template '{tname}' requires an IMAGE header, but no image was uploaded or provided (Meta Error 132000 guard)."
+            )
+    elif header_type == "NONE":
+        if header_media_id or header_image_url:
+            raise TemplateValidationError(
+                f"Template '{tname}' does not have an IMAGE header (header_type=NONE). "
+                "Remove the image attachment or select an image-header template to prevent Meta Error 132000."
+            )
+    elif header_type == "TEXT" and req["header_placeholders"]:
+        hdr_val = sanitize_template_param(header_text_param or recipient_name)
+        if not hdr_val:
+            raise TemplateValidationError(
+                f"Template '{tname}' requires a header text parameter {{{{1}}}}."
+            )
+        components.append({
+            "type": "header",
+            "parameters": [{"type": "text", "text": hdr_val}],
+        })
+    elif header_type in ("DOCUMENT", "VIDEO"):
+        if not header_media_id and not header_image_url:
+            raise TemplateValidationError(
+                f"Template '{tname}' requires a {header_type} header attachment."
+            )
+
+    # 2. Body parameter validation (Meta Error 132000 guard)
+    resolved_body: List[str] = []
+    if explicit_params is not None:
+        if len(explicit_params) != expected_body_count:
+            raise TemplateValidationError(
+                f"Template '{tname}' expects exactly {expected_body_count} body parameter(s), "
+                f"but {len(explicit_params)} were provided (Meta Error 132000 guard)."
+            )
+        for idx, raw_p in enumerate(explicit_params, start=1):
+            substituted = (
+                str(raw_p or "")
+                .replace("{{customer_name}}", recipient_name or "Customer")
+                .replace("{{message_text}}", message_text or "")
+            )
+            cleaned = sanitize_template_param(substituted)
+            if not cleaned:
+                raise TemplateValidationError(
+                    f"Template '{tname}' body parameter {{{{{idx}}}}} cannot be empty after sanitization."
+                )
+            resolved_body.append(cleaned)
+    else:
+        if expected_body_count == 0:
+            resolved_body = []
+        elif expected_body_count == 1:
+            cleaned = sanitize_template_param(recipient_name or "Customer")
+            if not cleaned:
+                raise TemplateValidationError(f"Template '{tname}' parameter {{{{1}}}} cannot be empty.")
+            resolved_body = [cleaned]
+        elif expected_body_count == 2:
+            p1 = sanitize_template_param(recipient_name or "Customer")
+            p2 = sanitize_template_param(message_text or "")
+            if not p1 or not p2:
+                raise TemplateValidationError(
+                    f"Template '{tname}' requires 2 body parameters ({{{{1}}}} and {{{{2}}}}); promotional message text cannot be empty."
+                )
+            resolved_body = [p1, p2]
+        else:
+            raise TemplateValidationError(
+                f"Template '{tname}' requires {expected_body_count} body parameters "
+                f"({', '.join('{{' + str(i) + '}}' for i in body_placeholders)}). Provide values for all {expected_body_count} slots."
+            )
+
+    if len(resolved_body) != expected_body_count:
+        raise TemplateValidationError(
+            f"Template '{tname}' parameter count mismatch: expected {expected_body_count}, got {len(resolved_body)}."
+        )
+
+    if expected_body_count > 0:
+        components.append({
+            "type": "body",
+            "parameters": [{"type": "text", "text": val} for val in resolved_body],
+        })
+
+    return components
+
+
 def extract_first_phone(raw_value: Any) -> str:
     """
     Extract ONLY the first phone number when a field contains multiple numbers
@@ -103,6 +290,19 @@ class BaseWhatsAppProvider(ABC):
         pass
 
     @abstractmethod
+    async def send_text_message(
+        self,
+        recipient_phone: str,
+        body_text: str,
+        client: Optional[httpx.AsyncClient] = None
+    ) -> Dict[str, Any]:
+        pass
+
+    @abstractmethod
+    async def fetch_media_content(self, media_id: str) -> Dict[str, Any]:
+        pass
+
+    @abstractmethod
     def verify_webhook_signature(self, payload: bytes, signature_header: str) -> bool:
         pass
 
@@ -156,6 +356,50 @@ class MockWhatsAppProvider(BaseWhatsAppProvider):
                 "messages": [{"id": mock_msg_id, "message_status": "accepted"}],
                 "mode": "MOCK_SIMULATION"
             }
+        }
+
+    async def send_text_message(
+        self,
+        recipient_phone: str,
+        body_text: str,
+        client: Optional[httpx.AsyncClient] = None
+    ) -> Dict[str, Any]:
+        norm_phone = normalize_phone_number(recipient_phone)
+        if not is_valid_phone(norm_phone):
+            return {
+                "success": False,
+                "message_id": None,
+                "status": "FAILED",
+                "failure_reason": f"Invalid Indian mobile number: {recipient_phone}",
+                "raw_response": {"error": "Invalid phone format"}
+            }
+        mock_msg_id = f"wamid.HBgM{norm_phone}TEXT{uuid.uuid4().hex[:14]}"
+        return {
+            "success": True,
+            "message_id": mock_msg_id,
+            "status": "SUBMITTED",
+            "failure_reason": None,
+            "raw_response": {
+                "messaging_product": "whatsapp",
+                "contacts": [{"input": recipient_phone, "wa_id": norm_phone}],
+                "messages": [{"id": mock_msg_id, "message_status": "accepted"}],
+                "mode": "MOCK_SIMULATION"
+            }
+        }
+
+    async def fetch_media_content(self, media_id: str) -> Dict[str, Any]:
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180">'
+            '<rect width="100%" height="100%" fill="#e2e8f0"/>'
+            '<text x="50%" y="50%" dominant-baseline="middle" text-anchor="middle" '
+            'font-family="sans-serif" font-size="14" fill="#334155">'
+            f'Sandbox Media: {media_id[:28]}</text></svg>'
+        ).encode("utf-8")
+        return {
+            "success": True,
+            "content": svg,
+            "mime_type": "image/svg+xml",
+            "filename": f"{media_id}.svg",
         }
 
     def verify_webhook_signature(self, payload: bytes, signature_header: str) -> bool:
@@ -339,6 +583,98 @@ class MetaWhatsAppCloudProvider(BaseWhatsAppProvider):
 
         async with httpx.AsyncClient(timeout=15.0) as owned_client:
             return await _post_with_retry(owned_client)
+
+    async def send_text_message(
+        self,
+        recipient_phone: str,
+        body_text: str,
+        client: Optional[httpx.AsyncClient] = None
+    ) -> Dict[str, Any]:
+        norm_phone = normalize_phone_number(recipient_phone)
+        if not is_valid_phone(norm_phone):
+            return {
+                "success": False,
+                "message_id": None,
+                "status": "FAILED",
+                "failure_reason": f"Invalid mobile format: {recipient_phone}",
+                "raw_response": {"error": "Invalid format"}
+            }
+
+        payload = {
+            "messaging_product": "whatsapp",
+            "recipient_type": "individual",
+            "to": norm_phone,
+            "type": "text",
+            "text": {
+                "preview_url": False,
+                "body": body_text,
+            },
+        }
+        headers = {
+            "Authorization": f"Bearer {self.api_token}",
+            "Content-Type": "application/json",
+        }
+
+        async def _send(http_client: httpx.AsyncClient) -> Dict[str, Any]:
+            try:
+                resp = await http_client.post(self.base_url, json=payload, headers=headers)
+                data = resp.json()
+                if resp.status_code == 200 and data.get("messages"):
+                    msg_id = data["messages"][0]["id"]
+                    return {
+                        "success": True,
+                        "message_id": msg_id,
+                        "status": "SUBMITTED",
+                        "failure_reason": None,
+                        "raw_response": data,
+                    }
+                error_obj = data.get("error", {}) if isinstance(data, dict) else {}
+                return {
+                    "success": False,
+                    "message_id": None,
+                    "status": "FAILED",
+                    "error_code": str(error_obj.get("code", resp.status_code)),
+                    "failure_reason": error_obj.get("message", f"HTTP {resp.status_code}"),
+                    "raw_response": data,
+                }
+            except Exception as e:
+                return {
+                    "success": False,
+                    "message_id": None,
+                    "status": "FAILED",
+                    "error_code": "PROVIDER_ERROR",
+                    "failure_reason": f"Provider send error ({type(e).__name__})",
+                    "raw_response": {"exception_type": type(e).__name__},
+                }
+
+        if client is not None:
+            return await _send(client)
+        async with httpx.AsyncClient(timeout=15.0) as owned_client:
+            return await _send(owned_client)
+
+    async def fetch_media_content(self, media_id: str) -> Dict[str, Any]:
+        meta_info_url = f"https://graph.facebook.com/{self.version}/{media_id}"
+        headers = {"Authorization": f"Bearer {self.api_token}"}
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            try:
+                info_resp = await client.get(meta_info_url, headers=headers)
+                info_json = info_resp.json()
+                if info_resp.status_code != 200 or not info_json.get("url"):
+                    err_msg = (info_json.get("error") or {}).get("message", f"HTTP {info_resp.status_code}")
+                    return {"success": False, "failure_reason": err_msg}
+
+                bin_resp = await client.get(info_json["url"], headers=headers)
+                if bin_resp.status_code != 200:
+                    return {"success": False, "failure_reason": f"Media binary download failed (HTTP {bin_resp.status_code})"}
+
+                return {
+                    "success": True,
+                    "content": bin_resp.content,
+                    "mime_type": info_json.get("mime_type") or bin_resp.headers.get("content-type", "application/octet-stream"),
+                    "filename": f"{media_id}",
+                }
+            except Exception as e:
+                return {"success": False, "failure_reason": f"Media proxy error ({type(e).__name__})"}
 
     def verify_webhook_signature(self, payload: bytes, signature_header: str) -> bool:
         if not signature_header or not signature_header.startswith("sha256="):

@@ -168,8 +168,22 @@ export const api = {
   },
 
   // Manual Campaigns & Media
-  getCampaignReadiness: (hasImage: boolean = false, signal?: AbortSignal) =>
-    request<any>(`/campaigns/readiness?has_image=${hasImage}`, { signal }),
+  getCampaignReadiness: (hasImage: boolean = false, signal?: AbortSignal, templateName?: string) => {
+    const params = new URLSearchParams();
+    params.set('has_image', String(hasImage));
+    if (templateName) params.set('template_name', templateName);
+    return request<any>(`/campaigns/readiness?${params.toString()}`, { signal });
+  },
+
+  previewCampaignRecipients: (payload: {
+    targeting_mode: 'CATEGORY' | 'ALL_OPTED_IN' | 'BATCH';
+    category_ids?: number[];
+    batch_day?: string;
+  }) =>
+    request<any>('/campaigns/preview-recipients', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   uploadCampaignImage: (formData: FormData) =>
     request<any>('/campaigns/media', {
@@ -178,7 +192,15 @@ export const api = {
     }),
 
   sendManualCampaign: async (payload: {
-    batch_day: string;
+    batch_day?: string;
+    targeting_mode?: 'CATEGORY' | 'ALL_OPTED_IN' | 'BATCH';
+    category_ids?: number[];
+    selected_customer_ids?: number[];
+    excluded_customer_ids?: number[];
+    template_id?: number;
+    template_name?: string;
+    template_params?: string[];
+    header_image_url?: string;
     campaign_name?: string;
     message_text: string;
     media_id?: number | null;
@@ -238,7 +260,9 @@ export const api = {
   markNotificationRead: (id: number) =>
     request<any>(`/notifications/${id}/read`, { method: 'PUT' }),
 
-  // Settings (Super Admin)
+  // Settings (Super Admin + Portal Read-Only)
+  getPortalSettings: () => request<any>('/settings/portal'),
+
   getSettings: () => request<any>('/settings'),
 
   getSettingsDiagnostics: () => request<any>('/settings/diagnostics'),
@@ -267,4 +291,236 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  // Customer Categories CRUD
+  getCategories: () => request<any>('/categories'),
+
+  createCategory: (payload: { name: string; description?: string; color?: string }) =>
+    request<any>('/categories', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateCategory: (id: number, payload: { name?: string; description?: string; color?: string }) =>
+    request<any>(`/categories/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteCategory: (id: number) =>
+    request<any>(`/categories/${id}`, {
+      method: 'DELETE',
+    }),
+
+  // Customers CRM & Auto-Sync
+  getCustomers: (params?: {
+    search?: string;
+    category_id?: string;
+    batch_day?: string;
+    opt_in?: string;
+    added_by_balaji?: boolean;
+    page?: number;
+    page_size?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.search) qs.set('search', params.search);
+    if (params?.category_id) qs.set('category_id', params.category_id);
+    if (params?.batch_day) qs.set('batch_day', params.batch_day);
+    if (params?.opt_in) qs.set('opt_in', params.opt_in);
+    if (params?.added_by_balaji) qs.set('added_by_balaji', 'true');
+    if (params?.page) qs.set('page', String(params.page));
+    if (params?.page_size) qs.set('page_size', String(params.page_size));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<any>(`/customers${suffix}`);
+  },
+
+  createCustomer: async (payload: {
+    customer_name: string;
+    mobile: string;
+    business_name?: string;
+    city?: string;
+    notes?: string;
+    category_ids: number[];
+    marketing_opt_in: boolean;
+    opt_in_source?: string;
+  }) => {
+    const res = await request<any>('/customers', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    invalidateBatchCache();
+    return res;
+  },
+
+  updateCustomer: async (
+    id: number,
+    payload: {
+      customer_name?: string;
+      mobile?: string;
+      business_name?: string;
+      city?: string;
+      notes?: string;
+      category_ids?: number[];
+      marketing_opt_in?: boolean;
+      opt_in_source?: string;
+    }
+  ) => {
+    const res = await request<any>(`/customers/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+    invalidateBatchCache();
+    return res;
+  },
+
+  deleteCustomer: async (id: number) => {
+    const res = await request<any>(`/customers/${id}`, {
+      method: 'DELETE',
+    });
+    invalidateBatchCache();
+    return res;
+  },
+
+  bulkAssignCategories: async (payload: {
+    category_ids: number[];
+    mode: 'add' | 'replace';
+    customer_ids?: number[];
+    batch_day?: string;
+    uncategorized_only?: boolean;
+  }) => {
+    const res = await request<any>('/customers/bulk-assign-categories', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    invalidateBatchCache();
+    return res;
+  },
+
+  // WhatsApp Inbox
+  getInboxUnreadCount: () => request<{ unread_count: number }>('/inbox/unread-count'),
+
+  getInboxTemplates: () => request<any[]>('/inbox/templates'),
+
+  getInboxConversations: (filterMode: string = 'all', search?: string) => {
+    const qs = new URLSearchParams();
+    qs.set('filter_mode', filterMode);
+    if (search) qs.set('search', search);
+    return request<any>(`/inbox/conversations?${qs.toString()}`);
+  },
+
+  openCustomerConversation: (customerId: number) =>
+    request<{ conversation_id: number; phone_number: string }>(
+      `/inbox/conversations/for-customer/${customerId}`,
+      { method: 'POST' }
+    ),
+
+  getInboxThread: (conversationId: number, markRead: boolean = true) =>
+    request<any>(`/inbox/conversations/${conversationId}/messages?mark_read=${markRead}`),
+
+  sendInboxReply: (conversationId: number, messageText: string) =>
+    request<any>(`/inbox/conversations/${conversationId}/reply`, {
+      method: 'POST',
+      body: JSON.stringify({ message_text: messageText }),
+    }),
+
+  sendInboxTemplate: (
+    conversationId: number,
+    payload: {
+      template_id: number;
+      template_params?: string[];
+      header_image_url?: string;
+      media_id?: number | null;
+      message_text?: string;
+    }
+  ) =>
+    request<any>(`/inbox/conversations/${conversationId}/send-template`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  simulateIncomingMessage: (payload: {
+    phone_number: string;
+    profile_name?: string;
+    message_type?: string;
+    message_text?: string;
+    timestamp_offset_seconds?: number;
+  }) =>
+    request<any>('/inbox/simulate-incoming', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // Dashboard Summary & Message Reports & Excel Export
+  getDashboardSummary: () => request<any>('/reports/dashboard-summary'),
+
+  getMessageReports: (params: {
+    status_tab: string;
+    date_from?: string;
+    date_to?: string;
+    campaign_id?: number;
+    category_id?: number;
+    search?: string;
+    page?: number;
+    page_size?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    qs.set('status_tab', params.status_tab || 'ALL');
+    if (params.date_from) qs.set('date_from', params.date_from);
+    if (params.date_to) qs.set('date_to', params.date_to);
+    if (params.campaign_id) qs.set('campaign_id', String(params.campaign_id));
+    if (params.category_id) qs.set('category_id', String(params.category_id));
+    if (params.search) qs.set('search', params.search);
+    if (params.page) qs.set('page', String(params.page));
+    if (params.page_size) qs.set('page_size', String(params.page_size));
+    return request<any>(`/reports/messages?${qs.toString()}`);
+  },
+
+  downloadMessageReportsExcel: async (params: {
+    status_tab: string;
+    date_from?: string;
+    date_to?: string;
+    campaign_id?: number;
+    category_id?: number;
+    search?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    qs.set('status_tab', params.status_tab || 'ALL');
+    if (params.date_from) qs.set('date_from', params.date_from);
+    if (params.date_to) qs.set('date_to', params.date_to);
+    if (params.campaign_id) qs.set('campaign_id', String(params.campaign_id));
+    if (params.category_id) qs.set('category_id', String(params.category_id));
+    if (params.search) qs.set('search', params.search);
+
+    const token = getAuthToken();
+    const response = await fetch(`${API_BASE}/reports/messages/export?${qs.toString()}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!response.ok) {
+      throw new ApiError('Failed to export Excel report', response.status);
+    }
+
+    const disposition = response.headers.get('Content-Disposition') || '';
+    const match = disposition.match(/filename="?([^"]+)"?/i);
+    const labelMap: Record<string, string> = {
+      SENT: 'Sent',
+      DELIVERED: 'Delivered',
+      READ: 'Read',
+      FAILED: 'Failed',
+      ALL: 'All',
+    };
+    const todayIst = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    const fallbackName = `Balaji_${labelMap[params.status_tab.toUpperCase()] || 'All'}_Messages_${todayIst}.xlsx`;
+    const filename = match?.[1] || fallbackName;
+
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    return filename;
+  },
 };

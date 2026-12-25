@@ -1,3 +1,4 @@
+import datetime
 from pathlib import Path
 from typing import Dict, Optional
 import httpx
@@ -9,9 +10,11 @@ from app.config import settings
 from app.database import get_db, backup_sqlite_database
 from app.integrations.whatsapp_provider import (
     MetaWhatsAppCloudProvider,
+    TemplateValidationError,
     is_valid_phone,
     normalize_phone_number,
     sanitize_template_param,
+    validate_and_build_template_components,
 )
 from app.models.models import (
     SystemSetting,
@@ -31,7 +34,7 @@ from app.runtime_config import (
     is_meta_app_secret_configured,
     is_meta_token_configured,
 )
-from app.security.auth import require_super_admin
+from app.security.auth import get_current_user, require_super_admin
 from app.security.crypto import encrypt_secret
 
 router = APIRouter(prefix="/settings", tags=["System Settings"])
@@ -56,6 +59,33 @@ class SingleTestSendRequest(BaseModel):
     phone_number: str = Field(..., min_length=8, max_length=30)
     message_text: str = Field(..., min_length=1, max_length=1024)
     media_id: Optional[int] = None
+
+
+@router.get("/portal")
+def get_portal_readonly_settings(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Read-only non-secret portal settings visible to both balaji_owner and nexus_admin."""
+    cfg = get_effective_whatsapp_config(db)
+    readiness_text = check_whatsapp_readiness(db, has_image=False)
+    readiness_image = check_whatsapp_readiness(db, has_image=True)
+    smap = {s.key: s.value for s in db.query(SystemSetting).all() if s.key}
+    return {
+        "client_name": smap.get("client_name", "Balaji Traders"),
+        "client_owner": smap.get("client_owner", "Mukesh Kanodia"),
+        "vendor_name": smap.get("vendor_name", "Nexus Solutions"),
+        "vendor_contact": smap.get("vendor_contact", "P. Vishruth"),
+        "requested_provider": cfg["requested_provider"],
+        "effective_provider": cfg["effective_provider"],
+        "meta_configured": is_meta_token_configured(db) and (cfg["phone_number_id"] not in _PLACEHOLDER_PHONE_IDS),
+        "webhook_path": "/api/webhooks/whatsapp",
+        "text_template_name": cfg["text_template_name"],
+        "image_template_name": cfg["image_template_name"],
+        "template_language": cfg["template_language"],
+        "text_template_approved": readiness_text["text_template_approved"],
+        "image_template_approved": readiness_image["image_template_approved"],
+    }
 
 
 @router.get("")
@@ -254,17 +284,18 @@ async def sync_meta_templates(
                 body_text = str(comp.get("text"))
         return header_type, body_text
 
-    # Upsert all real MARKETING templates returned by Meta WABA (plus configured promo templates)
+    # Upsert all real MARKETING / UTILITY templates returned by Meta WABA
     configured_names = {cfg["text_template_name"], cfg["image_template_name"]}
     for name, remote in by_name.items():
         category = str(remote.get("category") or "MARKETING").upper()
-        if category != "MARKETING" and name not in configured_names:
+        if category not in ("MARKETING", "UTILITY") and name not in configured_names:
             continue
         fallback_hdr = "IMAGE" if name == cfg["image_template_name"] else "NONE"
         hdr_type, body_txt = _extract_meta_template_parts(remote, fallback_header=fallback_hdr)
         local = db.query(MessageTemplate).filter(MessageTemplate.template_name == name).first()
         if local:
             local.meta_template_id = str(remote.get("id") or "")
+            local.category = category
             local.approval_status = str(remote.get("status") or local.approval_status).upper()
             local.is_active = True
             if remote.get("language"):
@@ -272,6 +303,7 @@ async def sync_meta_templates(
             if remote.get("components"):
                 local.header_type = hdr_type
                 local.body_text = body_txt
+                local.components_json = remote.get("components")
         else:
             local = MessageTemplate(
                 template_name=name,
@@ -280,6 +312,7 @@ async def sync_meta_templates(
                 language=remote.get("language") or cfg["template_language"],
                 header_type=hdr_type,
                 body_text=body_txt,
+                components_json=remote.get("components"),
                 approval_status=str(remote.get("status") or "PENDING").upper(),
                 is_active=True,
             )
@@ -344,8 +377,7 @@ async def send_single_test_message(
         from app.integrations.whatsapp_provider import MockWhatsAppProvider
         provider = MockWhatsAppProvider()
 
-    components = []
-
+    uploaded_meta_media_id = None
     if has_image:
         media_obj = db.query(CampaignMedia).filter(
             CampaignMedia.id == req.media_id
@@ -368,23 +400,36 @@ async def send_single_test_message(
                 status_code=400,
                 detail=up_res.get("failure_reason") or "Image upload failed."
             )
+        uploaded_meta_media_id = up_res["media_id"]
 
+    template = db.query(MessageTemplate).filter(
+        MessageTemplate.template_name == template_name
+    ).first()
+
+    if template:
+        try:
+            components = validate_and_build_template_components(
+                template=template,
+                recipient_name="Balaji Test User",
+                message_text=req.message_text,
+                header_media_id=uploaded_meta_media_id,
+            )
+        except TemplateValidationError as tv_err:
+            raise HTTPException(status_code=400, detail=str(tv_err))
+    else:
+        components = []
+        if uploaded_meta_media_id:
+            components.append({
+                "type": "header",
+                "parameters": [{"type": "image", "image": {"id": uploaded_meta_media_id}}],
+            })
         components.append({
-            "type": "header",
+            "type": "body",
             "parameters": [
-                {
-                    "type": "image",
-                    "image": {"id": up_res["media_id"]}
-                }
+                {"type": "text", "text": "Balaji Test User"},
+                {"type": "text", "text": sanitize_template_param(req.message_text)},
             ],
         })
-
-    components.append({
-        "type": "body",
-        "parameters": [
-            {"type": "text", "text": "Vishruth"}
-        ],
-    })
 
     send_res = await provider.send_template_message(
         recipient_phone=norm_phone,
@@ -399,21 +444,18 @@ async def send_single_test_message(
             detail=send_res.get("failure_reason") or "Test message failed."
         )
 
-    # Find the matching local template
-    template = db.query(MessageTemplate).filter(
-        MessageTemplate.template_name == template_name
-    ).first()
-
     # Save the accepted message, even when the recipient
     # is not present in the CRM customer database.
     test_message = WhatsAppMessage(
         customer_id=None,
+        customer_name_snapshot="Test Recipient",
         phone_number=norm_phone,
         message_type="TEST",
         template_id=template.id if template else None,
         content_preview=f"Test message using template: {template_name}",
         whatsapp_message_id=send_res.get("message_id"),
         status=send_res.get("status") or "SUBMITTED",
+        sent_at=datetime.datetime.utcnow() if send_res.get("success") else None,
         api_response_raw=send_res.get("raw_response") or {},
     )
 

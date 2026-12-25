@@ -55,9 +55,20 @@ def ensure_schema_migrations(target_engine=None):
         "customers": [
             ("batch_day", "VARCHAR(20)"),
             ("batch_position", "INTEGER"),
+            ("business_name", "VARCHAR(255)"),
+            ("city", "VARCHAR(120)"),
+            ("notes", "TEXT"),
+            ("marketing_opt_in", "BOOLEAN DEFAULT TRUE"),
+            ("opt_in_source", "VARCHAR(100)"),
+            ("opt_in_timestamp", "TIMESTAMP"),
+            ("last_contact_at", "TIMESTAMP"),
+            ("created_by_role", "VARCHAR(50)"),
+            ("created_by_user_id", "INTEGER"),
+            ("whatsapp_profile_name", "VARCHAR(255)"),
         ],
         "message_templates": [
             ("header_type", "VARCHAR(20) DEFAULT 'NONE'"),
+            ("components_json", "JSON"),
         ],
         "campaigns": [
             ("batch_day", "VARCHAR(20)"),
@@ -69,6 +80,10 @@ def ensure_schema_migrations(target_engine=None):
             ("meta_media_id", "VARCHAR(100)"),
             ("week_key", "VARCHAR(20)"),
             ("idempotency_key", "VARCHAR(64)"),
+            ("targeting_mode", "VARCHAR(30) DEFAULT 'BATCH'"),
+            ("category_ids", "JSON"),
+            ("category_name", "VARCHAR(255)"),
+            ("template_params", "JSON"),
             ("excluded_count", "INTEGER DEFAULT 0"),
             ("submitted_count", "INTEGER DEFAULT 0"),
             ("read_count", "INTEGER DEFAULT 0"),
@@ -80,22 +95,42 @@ def ensure_schema_migrations(target_engine=None):
         ],
         "whatsapp_messages": [
             ("batch_day", "VARCHAR(20)"),
+            ("conversation_id", "INTEGER"),
+            ("category_name", "VARCHAR(255)"),
+            ("customer_name_snapshot", "VARCHAR(255)"),
             ("meta_media_id", "VARCHAR(100)"),
             ("error_code", "VARCHAR(50)"),
             ("api_response_raw", "TEXT"),
             ("last_retry_at", "TIMESTAMP"),
             ("read_at", "TIMESTAMP"),
+            ("failed_at", "TIMESTAMP"),
+            ("sent_by_user_id", "INTEGER"),
         ],
     }
 
     with eng.begin() as conn:
+        is_pg = eng.dialect.name == "postgresql"
         for table_name, columns in alter_specs.items():
             if table_name not in existing_tables:
                 continue
             existing_cols = {col["name"] for col in inspector.get_columns(table_name)}
             for col_name, col_type in columns:
                 if col_name not in existing_cols:
-                    conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_type}"))
+                    if is_pg:
+                        conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS {col_name} {col_type}"))
+                    else:
+                        conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_type}"))
+
+        if "customers" in existing_tables:
+            # Backfill existing active customer records cleanly with marketing_opt_in=true & opt_in_source='existing_portal_import'
+            conn.execute(text(
+                "UPDATE customers SET "
+                "marketing_opt_in = CASE WHEN COALESCE(opt_out, FALSE) = TRUE OR COALESCE(whatsapp_opt_in, TRUE) = FALSE THEN FALSE ELSE TRUE END, "
+                "opt_in_source = COALESCE(opt_in_source, 'existing_portal_import'), "
+                "opt_in_timestamp = COALESCE(opt_in_timestamp, created_at, CURRENT_TIMESTAMP), "
+                "created_by_role = COALESCE(created_by_role, 'nexus_admin') "
+                "WHERE opt_in_source IS NULL OR marketing_opt_in IS NULL OR created_by_role IS NULL"
+            ))
 
         if "campaigns" in existing_tables:
             try:
@@ -111,16 +146,20 @@ def ensure_schema_migrations(target_engine=None):
                 ))
             except Exception:
                 pass
+            try:
+                conn.execute(text("CREATE INDEX IF NOT EXISTS ix_whatsapp_messages_conversation_id ON whatsapp_messages(conversation_id)"))
+            except Exception:
+                pass
 
         # On PostgreSQL, make campaigns.template_id nullable if legacy schema had NOT NULL
-        if eng.dialect.name == "postgresql" and "campaigns" in existing_tables:
+        if is_pg and "campaigns" in existing_tables:
             try:
                 conn.execute(text("ALTER TABLE campaigns ALTER COLUMN template_id DROP NOT NULL"))
             except Exception:
                 pass
 
-                # On PostgreSQL, allow test messages without a CRM customer
-        if eng.dialect.name == "postgresql" and "whatsapp_messages" in existing_tables:
+        # On PostgreSQL, allow test / inbox messages without a CRM customer
+        if is_pg and "whatsapp_messages" in existing_tables:
             conn.execute(text(
                 "ALTER TABLE whatsapp_messages "
                 "ALTER COLUMN customer_id DROP NOT NULL"

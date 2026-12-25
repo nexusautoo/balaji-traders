@@ -70,7 +70,7 @@ export const CampaignHistoryView: React.FC<CampaignHistoryViewProps> = ({
           <table className="w-full text-left text-xs">
             <thead className="border-b border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-800 dark:bg-slate-800/60 dark:text-slate-300">
               <tr>
-                <th className="px-4 py-3 font-semibold">Batch Day</th>
+                <th className="px-4 py-3 font-semibold">Audience / Category</th>
                 <th className="px-4 py-3 font-semibold">Campaign & Message</th>
                 <th className="px-4 py-3 font-semibold">Media</th>
                 <th className="px-4 py-3 font-semibold">Targets</th>
@@ -101,7 +101,7 @@ export const CampaignHistoryView: React.FC<CampaignHistoryViewProps> = ({
                   <tr key={c.id} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/40">
                     <td className="px-4 py-3">
                       <span className="rounded bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 px-2 py-0.5 text-[10px] font-bold">
-                        {c.batch_day}
+                        {c.category_name || c.batch_day}
                       </span>
                     </td>
                     <td className="px-4 py-3 max-w-xs">

@@ -1,13 +1,13 @@
 import datetime
 import io
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
 
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session, joinedload
 
 from app.config import settings
@@ -76,6 +76,76 @@ def _normalize_display_status(raw_status: str) -> str:
     return st
 
 
+WEEKDAY_BATCH_SET = {"MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY"}
+
+
+def _get_excluded_campaign_ids(db: Session, include_superseded: bool = False) -> Set[int]:
+    """
+    Identify CANCELLED campaigns and superseded 0-submitted FAILED runs (e.g. aborted pre-fix
+    template param runs that were later re-sent cleanly), so old dead retry rows do not inflate
+    active Dashboard Failed counters or default Message Reports.
+    """
+    if include_superseded:
+        return set()
+
+    camps = db.query(
+        Campaign.id,
+        Campaign.batch_day,
+        Campaign.category_name,
+        Campaign.status,
+        Campaign.submitted_count,
+        Campaign.delivered_count,
+        Campaign.read_count,
+        Campaign.failed_count,
+        Campaign.created_at,
+    ).all()
+
+    excluded: Set[int] = set()
+    active_success_runs = []
+    for c in camps:
+        st = (c.status or "").upper()
+        if st == "CANCELLED":
+            excluded.add(c.id)
+        elif st != "FAILED" or (c.submitted_count or 0) > 0 or (c.delivered_count or 0) > 0 or (c.read_count or 0) > 0:
+            if (c.submitted_count or 0) > 0 or (c.delivered_count or 0) > 0:
+                active_success_runs.append(c)
+
+    for c in camps:
+        if c.id in excluded:
+            continue
+        st = (c.status or "").upper()
+        if (
+            st == "FAILED"
+            and (c.submitted_count or 0) == 0
+            and (c.delivered_count or 0) == 0
+            and (c.read_count or 0) == 0
+            and (c.failed_count or 0) > 0
+        ):
+            c_day = (c.batch_day or "").upper()
+            c_cat = (c.category_name or "").strip().lower()
+            is_superseded = False
+            for later in active_success_runs:
+                if later.created_at and c.created_at and later.created_at <= c.created_at and later.id <= c.id:
+                    continue
+                if later.id <= c.id and not (later.created_at and c.created_at and later.created_at > c.created_at):
+                    continue
+                l_day = (later.batch_day or "").upper()
+                l_cat = (later.category_name or "").strip().lower()
+                if c_day in WEEKDAY_BATCH_SET and l_day == c_day:
+                    is_superseded = True
+                    break
+                if c_cat and l_cat == c_cat:
+                    is_superseded = True
+                    break
+                if c_day not in WEEKDAY_BATCH_SET and not c_cat:
+                    is_superseded = True
+                    break
+            if is_superseded:
+                excluded.add(c.id)
+
+    return excluded
+
+
 class ReportService:
     @staticmethod
     def get_dashboard_summary(db: Session) -> Dict[str, Any]:
@@ -110,7 +180,17 @@ class ReportService:
             or 0
         )
 
-        status_rows = db.query(WhatsAppMessage.status, func.count(WhatsAppMessage.id)).group_by(WhatsAppMessage.status).all()
+        excluded_campaign_ids = _get_excluded_campaign_ids(db, include_superseded=False)
+
+        msg_status_query = db.query(WhatsAppMessage.status, func.count(WhatsAppMessage.id))
+        if excluded_campaign_ids:
+            msg_status_query = msg_status_query.filter(
+                or_(
+                    WhatsAppMessage.campaign_id.is_(None),
+                    ~WhatsAppMessage.campaign_id.in_(excluded_campaign_ids),
+                )
+            )
+        status_rows = msg_status_query.group_by(WhatsAppMessage.status).all()
         counts_by_status = {str(st or "").upper(): int(cnt or 0) for st, cnt in status_rows}
 
         awaiting_delivery_count = counts_by_status.get("SUBMITTED", 0) + counts_by_status.get("SENT", 0)
@@ -118,11 +198,16 @@ class ReportService:
         read_count = counts_by_status.get("READ", 0)
         failed_count = counts_by_status.get("FAILED", 0)
 
+        all_time_failed_count = (
+            db.query(func.count(WhatsAppMessage.id))
+            .filter(WhatsAppMessage.status == "FAILED")
+            .scalar()
+            or 0
+        )
+        superseded_failed_count = max(0, int(all_time_failed_count) - int(failed_count))
+
         # Total Messages Sent = all messages accepted/sent to Meta (Sent + Delivered + Read)
         total_sent = awaiting_delivery_count + delivered_only_count + read_count
-        # Delivered KPI = delivered (either currently delivered or progressed to read) or strict current?
-        # Wait: keep Delivered KPI matching Message Reports Delivered or clearly include counts:
-        # Let's expose both strict current-status counts (matching the 5 tabs) AND cumulative counts cleanly!
         balaji_added_count = (
             db.query(func.count(Customer.id))
             .filter(Customer.status != "DELETED", Customer.created_by_role == "balaji_owner")
@@ -142,6 +227,9 @@ class ReportService:
             "delivered_cumulative": int(delivered_only_count + read_count),
             "read_messages": int(read_count),
             "failed_messages": int(failed_count),
+            "superseded_failed_messages": int(superseded_failed_count),
+            "all_time_failed_messages": int(all_time_failed_count),
+            "excluded_campaign_count": int(len(excluded_campaign_ids)),
             "balaji_added_customers": int(balaji_added_count),
         }
 
@@ -154,6 +242,7 @@ class ReportService:
         campaign_id: Optional[int] = None,
         category_id: Optional[int] = None,
         search: Optional[str] = None,
+        include_superseded: bool = False,
     ) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
         tab_key = (status_tab or "ALL").strip().upper()
         if tab_key not in STATUS_TAB_FILTERS:
@@ -168,11 +257,21 @@ class ReportService:
                 joinedload(WhatsAppMessage.campaign),
                 joinedload(WhatsAppMessage.template),
             )
+            .filter(WhatsAppMessage.status != "SKIPPED")
             .order_by(func.coalesce(WhatsAppMessage.sent_at, WhatsAppMessage.created_at).desc(), WhatsAppMessage.id.desc())
         )
 
         if campaign_id is not None:
             query = query.filter(WhatsAppMessage.campaign_id == campaign_id)
+        else:
+            excluded_ids = _get_excluded_campaign_ids(db, include_superseded=include_superseded)
+            if excluded_ids:
+                query = query.filter(
+                    or_(
+                        WhatsAppMessage.campaign_id.is_(None),
+                        ~WhatsAppMessage.campaign_id.in_(excluded_ids),
+                    )
+                )
 
         if start_utc is not None:
             query = query.filter(func.coalesce(WhatsAppMessage.sent_at, WhatsAppMessage.created_at) >= start_utc)
@@ -297,6 +396,7 @@ class ReportService:
         campaign_id: Optional[int] = None,
         category_id: Optional[int] = None,
         search: Optional[str] = None,
+        include_superseded: bool = False,
         page: int = 1,
         page_size: int = 50,
     ) -> Dict[str, Any]:
@@ -308,6 +408,7 @@ class ReportService:
             campaign_id=campaign_id,
             category_id=category_id,
             search=search,
+            include_superseded=include_superseded,
         )
         total = len(rows)
         safe_page_size = max(1, min(page_size, 250))
@@ -333,6 +434,7 @@ class ReportService:
         campaign_id: Optional[int] = None,
         category_id: Optional[int] = None,
         search: Optional[str] = None,
+        include_superseded: bool = False,
     ) -> Tuple[bytes, str]:
         tab_key = (status_tab or "ALL").strip().upper()
         rows, _ = ReportService._build_filtered_rows(
@@ -343,6 +445,7 @@ class ReportService:
             campaign_id=campaign_id,
             category_id=category_id,
             search=search,
+            include_superseded=include_superseded,
         )
 
         wb = openpyxl.Workbook()

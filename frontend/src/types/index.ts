@@ -309,7 +309,7 @@ export interface InboxTimelineMessage {
   uid: string;
   id: number;
   direction: 'INCOMING' | 'OUTGOING';
-  source: 'CUSTOMER_REPLY' | 'MANUAL_REPLY' | 'INBOX_TEMPLATE' | 'CAMPAIGN';
+  source: 'CUSTOMER_REPLY' | 'MANUAL_REPLY' | 'INBOX_TEMPLATE' | 'CAMPAIGN' | 'APP_ECHO';
   message_type: string;
   content: string;
   caption?: string | null;
@@ -427,6 +427,9 @@ export interface DashboardSummaryKPIs {
   delivered_cumulative: number;
   read_messages: number;
   failed_messages: number;
+  superseded_failed_messages?: number;
+  all_time_failed_messages?: number;
+  excluded_campaign_count?: number;
   balaji_added_customers: number;
 }
 

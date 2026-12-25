@@ -239,6 +239,12 @@ export const api = {
     return res;
   },
 
+  archiveCampaign: async (campaignId: number) => {
+    const res = await request<any>(`/campaigns/${campaignId}/archive`, { method: 'POST' });
+    invalidateBatchCache();
+    return res;
+  },
+
   simulateMockWebhooks: async (campaignId: number) => {
     const res = await request<any>(`/campaigns/${campaignId}/simulate-webhooks`, { method: 'POST' });
     invalidateBatchCache();
@@ -481,6 +487,7 @@ export const api = {
     campaign_id?: number;
     category_id?: number;
     search?: string;
+    include_superseded?: boolean;
     page?: number;
     page_size?: number;
   }) => {
@@ -491,6 +498,7 @@ export const api = {
     if (params.campaign_id) qs.set('campaign_id', String(params.campaign_id));
     if (params.category_id) qs.set('category_id', String(params.category_id));
     if (params.search) qs.set('search', params.search);
+    if (params.include_superseded) qs.set('include_superseded', 'true');
     if (params.page) qs.set('page', String(params.page));
     if (params.page_size) qs.set('page_size', String(params.page_size));
     return request<any>(`/reports/messages?${qs.toString()}`);
@@ -503,6 +511,7 @@ export const api = {
     campaign_id?: number;
     category_id?: number;
     search?: string;
+    include_superseded?: boolean;
   }) => {
     const qs = new URLSearchParams();
     qs.set('status_tab', params.status_tab || 'ALL');
@@ -511,6 +520,7 @@ export const api = {
     if (params.campaign_id) qs.set('campaign_id', String(params.campaign_id));
     if (params.category_id) qs.set('category_id', String(params.category_id));
     if (params.search) qs.set('search', params.search);
+    if (params.include_superseded) qs.set('include_superseded', 'true');
 
     const token = getAuthToken();
     const response = await fetch(`${API_BASE}/reports/messages/export?${qs.toString()}`, {

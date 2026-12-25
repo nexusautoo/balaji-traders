@@ -328,6 +328,26 @@ def retry_failed_campaign_messages(
     return res
 
 
+@router.post("/{campaign_id}/archive", response_model=CampaignSummaryResponse)
+def archive_campaign(
+    campaign_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_super_admin),
+):
+    campaign = (
+        db.query(Campaign)
+        .options(joinedload(Campaign.template), joinedload(Campaign.creator))
+        .filter(Campaign.id == campaign_id)
+        .first()
+    )
+    if not campaign:
+        raise HTTPException(status_code=404, detail="Campaign not found")
+    campaign.status = "CANCELLED"
+    summary = serialize_campaign_summary(db, campaign)
+    db.commit()
+    return summary
+
+
 @router.post("/{campaign_id}/simulate-webhooks")
 def simulate_campaign_webhooks(
     campaign_id: int,

@@ -154,6 +154,8 @@ async def process_whatsapp_webhook(
     now = datetime.datetime.utcnow()
     total_statuses = 0
     total_incoming = 0
+    total_echoes = 0
+    fields_seen = set()
 
     try:
         entries = body.get("entry", []) if isinstance(body, dict) else []
@@ -162,7 +164,16 @@ async def process_whatsapp_webhook(
             changes = entry.get("changes", []) if isinstance(entry, dict) else []
 
             for change in changes:
-                value = change.get("value", {}) if isinstance(change, dict) else {}
+                if not isinstance(change, dict):
+                    continue
+                field_name = str(change.get("field") or "messages").strip()
+                if field_name:
+                    fields_seen.add(field_name)
+                value = change.get("value", {})
+                if not isinstance(value, dict):
+                    continue
+
+                biz_phone = str((value.get("metadata") or {}).get("display_phone_number") or "")
 
                 # Build profile name lookup from Meta contacts[]
                 profile_names_by_wa_id = {}
@@ -287,7 +298,30 @@ async def process_whatsapp_webhook(
                         profile_names_by_wa_id=profile_names_by_wa_id,
                     )
 
-        # 3. Recalculate touched campaign counts
+                # 3. Handle WhatsApp Business App Coexistence echoes (`smb_message_echoes`)
+                for echo in value.get("message_echoes", []) or []:
+                    if not isinstance(echo, dict):
+                        continue
+                    total_echoes += 1
+                    InboxService.ingest_business_app_echo(
+                        db=db,
+                        echo=echo,
+                        profile_names_by_wa_id=profile_names_by_wa_id,
+                    )
+
+                # 4. Handle WhatsApp Business App Coexistence history sync (`history`)
+                hist_items = value.get("history", []) or []
+                if isinstance(hist_items, list) and hist_items:
+                    h_in, h_out = InboxService.ingest_history_batch(
+                        db=db,
+                        history_items=hist_items,
+                        business_phone_raw=biz_phone,
+                        profile_names_by_wa_id=profile_names_by_wa_id,
+                    )
+                    total_incoming += h_in
+                    total_echoes += h_out
+
+        # 5. Recalculate touched campaign counts
         if touched_campaign_ids:
             campaigns = (
                 db.query(Campaign)
@@ -297,12 +331,16 @@ async def process_whatsapp_webhook(
             for camp in campaigns:
                 recompute_campaign_counts(db, camp)
 
+        fields_label = ",".join(sorted(fields_seen)) or "messages"
         db.add(WebhookEventLog(
             http_status=200,
             signature_valid=sig_valid,
-            messages_count=total_incoming,
+            messages_count=total_incoming + total_echoes,
             statuses_count=total_statuses,
-            event_summary=f"Processed {total_incoming} incoming msg(s), {total_statuses} status update(s)",
+            event_summary=(
+                f"fields=[{fields_label}] Processed {total_incoming} incoming msg(s), "
+                f"{total_echoes} app echo(es), {total_statuses} status update(s)"
+            )[:250],
         ))
         db.commit()
 

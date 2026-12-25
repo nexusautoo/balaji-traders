@@ -159,8 +159,8 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
     },
     {
       title: 'Delivered Messages',
-      value: summary.delivered_messages.toLocaleString('en-IN'),
-      subtitle: `${summary.delivered_cumulative} total reached handset`,
+      value: summary.delivered_cumulative.toLocaleString('en-IN'),
+      subtitle: `${summary.delivered_messages.toLocaleString('en-IN')} unread delivered • ${summary.read_messages.toLocaleString('en-IN')} read`,
       icon: CheckCheck,
       tone: 'text-emerald-600 bg-emerald-50 dark:bg-emerald-950/60 dark:text-emerald-400',
       border: 'hover:border-emerald-400',
@@ -178,7 +178,10 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
     {
       title: 'Failed Messages',
       value: summary.failed_messages.toLocaleString('en-IN'),
-      subtitle: 'Check failure codes & retry',
+      subtitle:
+        (summary.superseded_failed_messages ?? 0) > 0
+          ? `${summary.superseded_failed_messages} superseded 0-sent retries excluded`
+          : 'Check failure codes & retry',
       icon: XCircle,
       tone: 'text-rose-600 bg-rose-50 dark:bg-rose-950/60 dark:text-rose-400',
       border: 'hover:border-rose-400',
@@ -411,8 +414,13 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
           </div>
 
           {inboxNotifications.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-slate-200 dark:border-slate-800 p-6 text-center text-xs text-slate-500">
-              No incoming WhatsApp messages received yet. Real customer replies arriving via the Meta webhook will appear here immediately.
+            <div className="rounded-xl border border-dashed border-slate-200 dark:border-slate-800 p-5 text-center text-xs text-slate-500 space-y-1.5">
+              <p className="font-semibold text-slate-700 dark:text-slate-200">
+                No incoming WhatsApp messages synced yet.
+              </p>
+              <p className="text-[11px] leading-relaxed">
+                New customer replies &amp; WhatsApp Business App echoes appear here automatically once Meta sends live webhooks (<code className="font-mono">messages</code> &amp; <code className="font-mono">smb_message_echoes</code>). Messages received on mobile before upgrading cannot be fetched retroactively by Meta.
+              </p>
             </div>
           ) : (
             <div className="space-y-2.5">

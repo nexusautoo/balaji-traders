@@ -182,15 +182,104 @@ def _categories_for_customer(db: Session, customer_id: Optional[int]) -> List[Di
     return [{"id": c.id, "name": c.name, "color": c.color} for c in rows]
 
 
+def _find_active_customer_by_phone(db: Session, phone: str) -> Optional[Customer]:
+    if not phone:
+        return None
+    cust = (
+        db.query(Customer)
+        .filter(Customer.normalized_phone == phone, Customer.status != "DELETED")
+        .order_by(Customer.id.asc())
+        .first()
+    )
+    if not cust and phone.startswith("91") and len(phone) == 12:
+        short_phone = phone[2:]
+        cust = (
+            db.query(Customer)
+            .filter(Customer.normalized_phone == short_phone, Customer.status != "DELETED")
+            .order_by(Customer.id.asc())
+            .first()
+        )
+    return cust
+
+
+def _sync_conversation_preview_from_history(db: Session, conv: Conversation) -> bool:
+    """
+    Backfill missing/stale conversation preview & incoming 24h anchor from existing
+    InboxMessage and WhatsAppMessage rows (e.g. after opening New Chat on a campaign contact).
+    """
+    changed = False
+    latest_inc = (
+        db.query(InboxMessage)
+        .filter(
+            or_(
+                InboxMessage.conversation_id == conv.id,
+                InboxMessage.phone_number == conv.phone_number,
+            )
+        )
+        .order_by(InboxMessage.meta_timestamp.desc(), InboxMessage.id.desc())
+        .first()
+    )
+    latest_out = (
+        db.query(WhatsAppMessage)
+        .filter(
+            or_(
+                WhatsAppMessage.conversation_id == conv.id,
+                WhatsAppMessage.phone_number == conv.phone_number,
+            ),
+            WhatsAppMessage.status != "SKIPPED",
+        )
+        .order_by(func.coalesce(WhatsAppMessage.sent_at, WhatsAppMessage.created_at).desc(), WhatsAppMessage.id.desc())
+        .first()
+    )
+
+    if latest_inc:
+        inc_dt = datetime.datetime.fromtimestamp(latest_inc.meta_timestamp, tz=datetime.timezone.utc).replace(tzinfo=None)
+        if not conv.last_incoming_meta_ts or latest_inc.meta_timestamp > conv.last_incoming_meta_ts:
+            conv.last_incoming_meta_ts = latest_inc.meta_timestamp
+            conv.last_incoming_at = inc_dt
+            changed = True
+    else:
+        inc_dt = None
+
+    out_dt = (latest_out.sent_at or latest_out.created_at) if latest_out else None
+
+    pick_dir = None
+    pick_dt = None
+    pick_preview = None
+    pick_type = None
+    if inc_dt and (not out_dt or inc_dt >= out_dt):
+        pick_dir = "INCOMING"
+        pick_dt = inc_dt
+        pick_preview = latest_inc.text_body or latest_inc.caption or f"[{latest_inc.message_type.upper()}]"
+        pick_type = latest_inc.message_type or "text"
+    elif latest_out and out_dt:
+        pick_dir = "OUTGOING"
+        pick_dt = out_dt
+        pick_preview = latest_out.content_preview or ""
+        pick_type = "template" if (latest_out.template_id or latest_out.campaign_id) else "text"
+
+    if pick_dt and (not conv.last_message_preview or not conv.last_message_at or pick_dt > conv.last_message_at):
+        conv.last_message_preview = pick_preview[:500]
+        conv.last_message_type = pick_type
+        conv.last_message_direction = pick_dir
+        conv.last_message_at = pick_dt
+        changed = True
+
+    return changed
+
+
 class InboxService:
     @staticmethod
     def ingest_incoming_message(
         db: Session,
         incoming: Dict[str, Any],
         profile_names_by_wa_id: Optional[Dict[str, str]] = None,
+        create_notification: bool = True,
+        increment_unread: bool = True,
+        fallback_from_phone: Optional[str] = None,
     ) -> Optional[InboxMessage]:
         wamid = str(incoming.get("id") or "").strip()
-        from_raw = str(incoming.get("from") or "").strip()
+        from_raw = str(incoming.get("from") or fallback_from_phone or "").strip()
         from_phone = normalize_phone_number(from_raw)
         if not from_phone or not wamid:
             return None
@@ -215,14 +304,10 @@ class InboxService:
                 profile_name = " ".join(str(profile_name).split())[:255]
 
         # Match existing active customer by normalized 91XXXXXXXXXX or auto-create cleanly
-        customer = (
-            db.query(Customer)
-            .filter(Customer.normalized_phone == from_phone, Customer.status != "DELETED")
-            .order_by(Customer.id.asc())
-            .first()
-        )
+        customer = _find_active_customer_by_phone(db, from_phone)
         if customer:
-            customer.last_contact_at = incoming_dt
+            if not customer.last_contact_at or incoming_dt > customer.last_contact_at:
+                customer.last_contact_at = incoming_dt
             if profile_name and not customer.whatsapp_profile_name:
                 customer.whatsapp_profile_name = profile_name
         else:
@@ -282,7 +367,7 @@ class InboxService:
                 last_message_at=incoming_dt,
                 last_incoming_at=incoming_dt,
                 last_incoming_meta_ts=meta_ts,
-                unread_count=1,
+                unread_count=1 if increment_unread else 0,
             )
             db.add(conv)
             db.flush()
@@ -299,7 +384,8 @@ class InboxService:
                 conv.last_message_type = parsed["message_type"]
                 conv.last_message_direction = "INCOMING"
                 conv.last_message_at = incoming_dt
-            conv.unread_count = (conv.unread_count or 0) + 1
+            if increment_unread:
+                conv.unread_count = (conv.unread_count or 0) + 1
 
         msg_row = InboxMessage(
             conversation_id=conv.id,
@@ -317,7 +403,7 @@ class InboxService:
             raw_payload=incoming,
             meta_timestamp=meta_ts,
             received_at=datetime.datetime.utcnow(),
-            is_read_by_staff=False,
+            is_read_by_staff=not increment_unread,
         )
         try:
             with db.begin_nested():
@@ -327,15 +413,195 @@ class InboxService:
             return None
 
         # Create real in-app notification for both roles
-        db.add(SystemNotification(
-            recipient_role="ALL",
-            title=f"New WhatsApp reply from {display_name}"[:250],
-            message=f"{from_phone}: {parsed['preview'][:160]}",
-            category="INBOX",
-            is_read=False,
-            link=f"/inbox?conversation={conv.id}",
-        ))
+        if create_notification:
+            db.add(SystemNotification(
+                recipient_role="ALL",
+                title=f"New WhatsApp reply from {display_name}"[:250],
+                message=f"{from_phone}: {parsed['preview'][:160]}",
+                category="INBOX",
+                is_read=False,
+                link=f"/inbox?conversation={conv.id}",
+            ))
         return msg_row
+
+    @staticmethod
+    def ingest_business_app_echo(
+        db: Session,
+        echo: Dict[str, Any],
+        profile_names_by_wa_id: Optional[Dict[str, str]] = None,
+        forced_to_phone: Optional[str] = None,
+        status_override: Optional[str] = None,
+    ) -> Optional[WhatsAppMessage]:
+        """
+        Ingest an outgoing message sent from the owner's WhatsApp Business mobile app
+        via Meta Coexistence webhooks (`smb_message_echoes` / `history`).
+        Does NOT open/extend the customer's 24-hour reply window or increment unread_count.
+        """
+        wamid = str(echo.get("id") or "").strip()
+        to_raw = str(forced_to_phone or echo.get("to") or "").strip()
+        to_phone = normalize_phone_number(to_raw)
+        if (not to_phone or not is_valid_e164_digits(to_phone)) and profile_names_by_wa_id:
+            for k in profile_names_by_wa_id.keys():
+                cand = normalize_phone_number(k)
+                if is_valid_e164_digits(cand):
+                    to_phone = cand
+                    break
+        if not to_phone or not wamid:
+            return None
+
+        already = db.query(WhatsAppMessage).filter(WhatsAppMessage.whatsapp_message_id == wamid).first()
+        if already:
+            return None
+
+        meta_ts = _parse_meta_unix_ts(echo.get("timestamp"))
+        echo_dt = datetime.datetime.fromtimestamp(meta_ts, tz=datetime.timezone.utc).replace(tzinfo=None)
+        parsed = extract_incoming_message_fields(echo)
+
+        profile_name = None
+        if profile_names_by_wa_id:
+            profile_name = profile_names_by_wa_id.get(to_phone) or profile_names_by_wa_id.get(to_raw)
+            if profile_name:
+                profile_name = " ".join(str(profile_name).split())[:255]
+
+        customer = _find_active_customer_by_phone(db, to_phone)
+        if customer:
+            if not customer.last_contact_at or echo_dt > customer.last_contact_at:
+                customer.last_contact_at = echo_dt
+            if profile_name and not customer.whatsapp_profile_name:
+                customer.whatsapp_profile_name = profile_name
+        else:
+            display = profile_name or f"WhatsApp +{to_phone}"
+            base_code = f"WA_{to_phone}"
+            code = base_code
+            suffix = 1
+            while db.query(Customer.id).filter(Customer.customer_code == code).first():
+                code = f"{base_code}_{suffix}"
+                suffix += 1
+            customer = Customer(
+                customer_code=code,
+                customer_name=display,
+                ledger_name=display,
+                whatsapp_profile_name=profile_name,
+                mobile=to_phone,
+                normalized_phone=to_phone,
+                whatsapp_opt_in=True,
+                opt_out=False,
+                marketing_opt_in=True,
+                opt_in_source="whatsapp_app_echo",
+                opt_in_timestamp=echo_dt,
+                last_contact_at=echo_dt,
+                created_by_role="whatsapp_app_echo",
+                status="ACTIVE",
+                batch_day="UNASSIGNED",
+            )
+            db.add(customer)
+            db.flush()
+
+        display_name = customer.customer_name or profile_name or f"+{to_phone}"
+        conv = db.query(Conversation).filter(Conversation.phone_number == to_phone).first()
+        if not conv:
+            conv = Conversation(
+                customer_id=customer.id,
+                phone_number=to_phone,
+                customer_name=display_name,
+                whatsapp_profile_name=profile_name,
+                last_message_preview=parsed["preview"][:500],
+                last_message_type=parsed["message_type"],
+                last_message_direction="OUTGOING",
+                last_message_at=echo_dt,
+                unread_count=0,
+            )
+            db.add(conv)
+            db.flush()
+        else:
+            conv.customer_id = customer.id
+            conv.customer_name = display_name
+            if not conv.last_message_at or echo_dt >= conv.last_message_at:
+                conv.last_message_preview = parsed["preview"][:500]
+                conv.last_message_type = parsed["message_type"]
+                conv.last_message_direction = "OUTGOING"
+                conv.last_message_at = echo_dt
+
+        msg_status = str(status_override or "SENT").upper()
+        if msg_status not in ("SUBMITTED", "SENT", "DELIVERED", "READ", "FAILED"):
+            msg_status = "SENT"
+
+        msg = WhatsAppMessage(
+            customer_id=customer.id,
+            conversation_id=conv.id,
+            customer_name_snapshot=display_name,
+            phone_number=to_phone,
+            message_type="APP_ECHO",
+            content_preview=parsed["preview"],
+            meta_media_id=parsed["media_id"],
+            whatsapp_message_id=wamid,
+            status=msg_status,
+            sent_at=echo_dt,
+            delivered_at=echo_dt if msg_status in ("DELIVERED", "READ") else None,
+            read_at=echo_dt if msg_status == "READ" else None,
+        )
+        try:
+            with db.begin_nested():
+                db.add(msg)
+                db.flush()
+        except IntegrityError:
+            return None
+        return msg
+
+    @staticmethod
+    def ingest_history_batch(
+        db: Session,
+        history_items: List[Dict[str, Any]],
+        business_phone_raw: Optional[str] = None,
+        profile_names_by_wa_id: Optional[Dict[str, str]] = None,
+    ) -> Tuple[int, int]:
+        """Process Coexistence `history` webhook chunks cleanly & idempotently."""
+        biz_norm = normalize_phone_number(business_phone_raw or "")
+        inc_count = 0
+        echo_count = 0
+        now_ts = int(time.time())
+
+        for chunk in history_items or []:
+            if not isinstance(chunk, dict):
+                continue
+            for thread in chunk.get("threads", []) or []:
+                if not isinstance(thread, dict):
+                    continue
+                thread_phone = normalize_phone_number(thread.get("id") or "")
+                for hmsg in thread.get("messages", []) or []:
+                    if not isinstance(hmsg, dict):
+                        continue
+                    msg_from = normalize_phone_number(hmsg.get("from") or "")
+                    msg_to = normalize_phone_number(hmsg.get("to") or "")
+                    is_outgoing = bool(
+                        (biz_norm and msg_from == biz_norm)
+                        or (thread_phone and msg_to and msg_to == thread_phone and msg_from != thread_phone)
+                    )
+                    if is_outgoing:
+                        hctx = hmsg.get("history_context") if isinstance(hmsg.get("history_context"), dict) else {}
+                        row = InboxService.ingest_business_app_echo(
+                            db=db,
+                            echo=hmsg,
+                            profile_names_by_wa_id=profile_names_by_wa_id,
+                            forced_to_phone=thread_phone or msg_to,
+                            status_override=hctx.get("status"),
+                        )
+                        if row:
+                            echo_count += 1
+                    else:
+                        meta_ts = _parse_meta_unix_ts(hmsg.get("timestamp"))
+                        recent = (now_ts - meta_ts) <= WINDOW_24H_SAFETY_SECONDS
+                        row = InboxService.ingest_incoming_message(
+                            db=db,
+                            incoming=hmsg,
+                            profile_names_by_wa_id=profile_names_by_wa_id,
+                            create_notification=False,
+                            increment_unread=recent,
+                            fallback_from_phone=thread_phone,
+                        )
+                        if row:
+                            inc_count += 1
+        return inc_count, echo_count
 
     @staticmethod
     def ensure_conversation_for_customer(db: Session, customer_id: int) -> Conversation:
@@ -354,6 +620,7 @@ class InboxService:
         if conv:
             conv.customer_id = cust.id
             conv.customer_name = cust.customer_name
+            _sync_conversation_preview_from_history(db, conv)
             db.commit()
             db.refresh(conv)
             return conv
@@ -366,6 +633,8 @@ class InboxService:
             unread_count=0,
         )
         db.add(conv)
+        db.flush()
+        _sync_conversation_preview_from_history(db, conv)
         db.commit()
         db.refresh(conv)
         return conv
@@ -385,6 +654,19 @@ class InboxService:
             )
             .all()
         )
+
+        # Heal any threads missing previews (e.g. earlier New Chat threads before campaign backfill)
+        backfilled = False
+        for conv in convs:
+            if not conv.last_message_preview:
+                if _sync_conversation_preview_from_history(db, conv):
+                    backfilled = True
+        if backfilled:
+            db.commit()
+            convs.sort(
+                key=lambda c: (c.last_message_at or c.updated_at or c.created_at or datetime.datetime.min, c.id),
+                reverse=True,
+            )
 
         cust_ids = [c.customer_id for c in convs if c.customer_id]
         cat_map: Dict[int, List[Dict[str, Any]]] = {cid: [] for cid in cust_ids}
@@ -492,7 +774,12 @@ class InboxService:
 
         incoming_rows = (
             db.query(InboxMessage)
-            .filter(InboxMessage.conversation_id == conversation_id)
+            .filter(
+                or_(
+                    InboxMessage.conversation_id == conversation_id,
+                    InboxMessage.phone_number == conv.phone_number,
+                )
+            )
             .order_by(InboxMessage.meta_timestamp.asc(), InboxMessage.id.asc())
             .all()
         )
@@ -546,14 +833,28 @@ class InboxService:
                 if out.campaign_id
                 else "INBOX_TEMPLATE"
                 if out.message_type == "INBOX_TEMPLATE"
+                else "APP_ECHO"
+                if out.message_type == "APP_ECHO"
                 else "MANUAL_REPLY"
             )
+            out_msg_type = "template" if (out.template_id or out.campaign_id) else "text"
+            if out.meta_media_id and out.message_type in ("APP_ECHO", "INBOX_REPLY"):
+                pv_lower = (out.content_preview or "").lower()
+                if "[voice note]" in pv_lower or "[audio" in pv_lower:
+                    out_msg_type = "audio"
+                elif "[video" in pv_lower:
+                    out_msg_type = "video"
+                elif "[document" in pv_lower:
+                    out_msg_type = "document"
+                else:
+                    out_msg_type = "image"
+
             timeline.append({
                 "uid": f"out-{out.id}",
                 "id": out.id,
                 "direction": "OUTGOING",
                 "source": src,
-                "message_type": "template" if (out.template_id or out.campaign_id) else "text",
+                "message_type": out_msg_type,
                 "content": out.content_preview,
                 "caption": None,
                 "media_id": out.meta_media_id,
@@ -562,6 +863,8 @@ class InboxService:
                 "media_proxy_url": (
                     f"/api/campaigns/media/{out.campaign.media_id}"
                     if out.campaign and out.campaign.media_id
+                    else f"/api/inbox/media/{out.meta_media_id}"
+                    if out.meta_media_id and out.message_type in ("APP_ECHO", "INBOX_REPLY")
                     else None
                 ),
                 "interactive_payload": None,

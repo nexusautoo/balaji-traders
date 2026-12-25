@@ -56,6 +56,7 @@ export const MessageReportsView: React.FC<MessageReportsViewProps> = ({
   const [campaignId, setCampaignId] = useState('');
   const [categoryId, setCategoryId] = useState('');
   const [search, setSearch] = useState('');
+  const [includeSuperseded, setIncludeSuperseded] = useState(false);
   const [page, setPage] = useState(1);
 
   const [report, setReport] = useState<MessageReportsResponse | null>(null);
@@ -94,6 +95,7 @@ export const MessageReportsView: React.FC<MessageReportsViewProps> = ({
         campaign_id: campaignId ? Number(campaignId) : undefined,
         category_id: categoryId ? Number(categoryId) : undefined,
         search: search.trim() || undefined,
+        include_superseded: includeSuperseded,
         page,
         page_size: 50,
       });
@@ -103,7 +105,7 @@ export const MessageReportsView: React.FC<MessageReportsViewProps> = ({
     } finally {
       setIsLoading(false);
     }
-  }, [activeTab, dateFrom, dateTo, campaignId, categoryId, search, page, triggerToast]);
+  }, [activeTab, dateFrom, dateTo, campaignId, categoryId, search, includeSuperseded, page, triggerToast]);
 
   useEffect(() => {
     let active = true;
@@ -126,6 +128,7 @@ export const MessageReportsView: React.FC<MessageReportsViewProps> = ({
         campaign_id: campaignId ? Number(campaignId) : undefined,
         category_id: categoryId ? Number(categoryId) : undefined,
         search: search.trim() || undefined,
+        include_superseded: includeSuperseded,
       });
       triggerToast(`Downloaded ${filename}`, 'success');
     } catch (err: any) {
@@ -275,6 +278,19 @@ export const MessageReportsView: React.FC<MessageReportsViewProps> = ({
             </option>
           ))}
         </select>
+
+        <label className="sm:col-span-2 lg:col-span-5 inline-flex items-center gap-2 text-[11px] font-medium text-slate-600 dark:text-slate-300 cursor-pointer pt-1">
+          <input
+            type="checkbox"
+            checked={includeSuperseded}
+            onChange={(e) => {
+              setIncludeSuperseded(e.target.checked);
+              setPage(1);
+            }}
+            className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+          />
+          <span>Include superseded 0-sent failed runs &amp; archived campaigns in table/export</span>
+        </label>
       </div>
 
       {/* Report Table */}

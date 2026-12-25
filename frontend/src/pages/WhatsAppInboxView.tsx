@@ -448,10 +448,12 @@ export const WhatsAppInboxView: React.FC<WhatsAppInboxViewProps> = ({
           {isLoadingList ? (
             <div className="p-8 text-center text-xs text-slate-400">Loading conversations...</div>
           ) : conversations.length === 0 ? (
-            <div className="p-8 text-center text-xs text-slate-400 space-y-2">
-              <p>No conversations match this view.</p>
-              <p className="text-[11px]">
-                Incoming customer messages from WhatsApp will appear here automatically.
+            <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400 space-y-2">
+              <p className="font-semibold text-slate-700 dark:text-slate-200">
+                No conversations match this view.
+              </p>
+              <p className="text-[11px] leading-relaxed">
+                New customer replies &amp; WhatsApp Business App echoes sync live via Meta webhooks (<code className="font-mono">messages</code>, <code className="font-mono">smb_message_echoes</code>). Messages received on your phone before the webhook upgrade cannot be pulled retroactively by Meta.
               </p>
             </div>
           ) : (
@@ -626,7 +628,7 @@ export const WhatsAppInboxView: React.FC<WhatsAppInboxViewProps> = ({
                             : 'bg-emerald-50 border-emerald-200 text-slate-900 dark:bg-emerald-950/60 dark:border-emerald-900 dark:text-slate-100 rounded-tr-xs'
                         }`}
                       >
-                        {(m.campaign_name || m.template_name || m.source === 'MANUAL_REPLY') && (
+                        {(m.campaign_name || m.template_name || m.source === 'MANUAL_REPLY' || m.source === 'APP_ECHO') && (
                           <div className="mb-1 flex items-center gap-1.5 text-[10px] font-bold text-slate-500 dark:text-slate-400">
                             {m.campaign_name && (
                               <span className="rounded bg-blue-100 dark:bg-blue-900/50 text-blue-700 dark:text-blue-300 px-1.5 py-0.5">
@@ -638,11 +640,16 @@ export const WhatsAppInboxView: React.FC<WhatsAppInboxViewProps> = ({
                                 Template: {m.template_name}
                               </span>
                             )}
+                            {m.source === 'APP_ECHO' && (
+                              <span className="rounded bg-teal-100 dark:bg-teal-900/50 text-teal-700 dark:text-teal-300 px-1.5 py-0.5">
+                                WhatsApp Business App
+                              </span>
+                            )}
                           </div>
                         )}
 
                         {/* Media Rendering */}
-                        {m.media_proxy_url && (m.message_type === 'image' || m.message_type === 'sticker' || m.source === 'CAMPAIGN') && (
+                        {m.media_proxy_url && !['audio', 'video', 'document'].includes(m.message_type) && (
                           <div className="mb-2">
                             <AuthImage
                               src={m.media_proxy_url}

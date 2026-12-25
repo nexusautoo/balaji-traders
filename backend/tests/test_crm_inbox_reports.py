@@ -9,7 +9,7 @@ import pytest
 from app.main import app
 from app.database import get_db
 from app.init_db import DEFAULT_CUSTOMER_CATEGORIES, seed_default_categories
-from app.models.models import Customer, CustomerCategory, MessageTemplate, WhatsAppMessage
+from app.models.models import Campaign, Customer, CustomerCategory, MessageTemplate, User, WhatsAppMessage
 
 
 def _get_db_session():
@@ -614,4 +614,224 @@ def test_excel_auto_categorization_template_and_webhook_logs(client, admin_heade
     wlogs = client.get("/api/settings/webhook-logs", headers=admin_headers)
     assert wlogs.status_code == 200
     assert len(wlogs.json()) >= 1
+
+
+def test_coexistence_echoes_history_new_chat_backfill_and_superseded_failed_exclusion(client, admin_headers, owner_headers):
+    before_dash = client.get("/api/reports/dashboard-summary", headers=owner_headers).json()
+    before_rep = client.get("/api/reports/messages?status_tab=FAILED", headers=owner_headers).json()
+    before_sup = client.get("/api/reports/messages?status_tab=FAILED&include_superseded=true", headers=owner_headers).json()
+
+    # 1. Create two customers with existing campaign messages (simulates Friday campaign -> New Chat)
+    cust_res = client.post(
+        "/api/customers",
+        json={
+            "customer_name": "Khammam Coexistence Client",
+            "mobile": "9885100933",
+            "marketing_opt_in": True,
+            "category_ids": [],
+        },
+        headers=admin_headers,
+    )
+    assert cust_res.status_code == 201
+    cust_id = cust_res.json()["id"]
+
+    cust2_res = client.post(
+        "/api/customers",
+        json={
+            "customer_name": "Khammam Coexistence Client 2",
+            "mobile": "9999888777",
+            "marketing_opt_in": True,
+            "category_ids": [],
+        },
+        headers=admin_headers,
+    )
+    assert cust2_res.status_code == 201
+    cust2_id = cust2_res.json()["id"]
+
+    gen, db = _get_db_session()
+    try:
+        admin_user = db.query(User).first()
+        tmpl = db.query(MessageTemplate).filter(MessageTemplate.approval_status == "APPROVED").first()
+        # Create an aborted 0-submitted FAILED Saturday campaign + a newer working Saturday campaign (1 submitted, 1 failed)
+        c_aborted = Campaign(
+            name="Saturday Batch Aborted #132000",
+            batch_day="SATURDAY",
+            targeting_mode="BATCH",
+            template_id=tmpl.id if tmpl else None,
+            template_name=tmpl.template_name if tmpl else "re_engagement",
+            week_key="2025-W50",
+            target_count=2,
+            submitted_count=0,
+            delivered_count=0,
+            failed_count=2,
+            status="FAILED",
+            created_by_id=admin_user.id,
+        )
+        c_valid = Campaign(
+            name="Saturday Batch Live",
+            batch_day="SATURDAY",
+            targeting_mode="BATCH",
+            template_id=tmpl.id if tmpl else None,
+            template_name=tmpl.template_name if tmpl else "re_engagement",
+            week_key="2025-W50",
+            target_count=2,
+            submitted_count=1,
+            delivered_count=1,
+            failed_count=1,
+            status="PARTIAL",
+            created_by_id=admin_user.id,
+        )
+        db.add_all([c_aborted, c_valid])
+        db.flush()
+
+        db.add_all([
+            WhatsAppMessage(
+                campaign_id=c_aborted.id,
+                customer_id=cust_id,
+                customer_name_snapshot="Khammam Coexistence Client",
+                phone_number="919885100933",
+                message_type="TEXT",
+                content_preview="Aborted old run",
+                status="FAILED",
+                failure_reason="[132000] Number of parameters does not match",
+            ),
+            WhatsAppMessage(
+                campaign_id=c_aborted.id,
+                customer_id=cust2_id,
+                customer_name_snapshot="Khammam Coexistence Client 2",
+                phone_number="919999888777",
+                message_type="TEXT",
+                content_preview="Aborted old run 2",
+                status="FAILED",
+                failure_reason="[132000] Number of parameters does not match",
+            ),
+            WhatsAppMessage(
+                campaign_id=c_valid.id,
+                customer_id=cust_id,
+                customer_name_snapshot="Khammam Coexistence Client",
+                phone_number="919885100933",
+                message_type="TEXT",
+                content_preview="Hello Khammam Coexistence Client, Friday offer",
+                whatsapp_message_id="wamid.friday.sent.1",
+                status="DELIVERED",
+            ),
+            WhatsAppMessage(
+                campaign_id=c_valid.id,
+                customer_id=cust2_id,
+                customer_name_snapshot="Khammam Coexistence Client 2",
+                phone_number="919999888777",
+                message_type="TEXT",
+                content_preview="Hello Failed Valid",
+                status="FAILED",
+                failure_reason="[131026] Message undeliverable",
+            ),
+        ])
+        db.commit()
+        aborted_id = c_aborted.id
+        valid_id = c_valid.id
+    finally:
+        try:
+            next(gen)
+        except StopIteration:
+            pass
+
+    # 2. Verify New Chat backfills campaign preview instead of "No messages yet"
+    open_res = client.post(f"/api/inbox/conversations/for-customer/{cust_id}", headers=owner_headers)
+    assert open_res.status_code == 200
+    conv_id = open_res.json()["conversation_id"]
+
+    list_res = client.get("/api/inbox/conversations", headers=owner_headers)
+    assert list_res.status_code == 200
+    conv_item = next(c for c in list_res.json()["conversations"] if c["id"] == conv_id)
+    assert "Hello Khammam Coexistence Client" in conv_item["last_message_preview"]
+    assert conv_item["is_window_open"] is False
+
+    # 3. Simulate Meta Coexistence smb_message_echoes webhook (outgoing reply sent from mobile WA Business App)
+    echo_payload = {
+        "object": "whatsapp_business_account",
+        "entry": [{
+            "changes": [{
+                "field": "smb_message_echoes",
+                "value": {
+                    "metadata": {"display_phone_number": "919848071959"},
+                    "message_echoes": [{
+                        "from": "919848071959",
+                        "to": "919885100933",
+                        "id": "wamid.echo.12345",
+                        "timestamp": str(int(time.time())),
+                        "type": "text",
+                        "text": {"body": "Sent from mobile Business App"},
+                    }],
+                },
+            }]
+        }],
+    }
+    raw = json.dumps(echo_payload).encode("utf-8")
+    sig = "sha256=" + hmac.new(b"mock_app_secret", raw, hashlib.sha256).hexdigest()
+    echo_res = client.post("/api/webhooks/whatsapp", content=raw, headers={"X-Hub-Signature-256": sig, "Content-Type": "application/json"})
+    assert echo_res.status_code == 200
+
+    # Echo appears in thread with source == APP_ECHO, is idempotent, and does NOT open 24h window
+    thread_res = client.get(f"/api/inbox/conversations/{conv_id}/messages", headers=owner_headers)
+    assert thread_res.status_code == 200
+    msgs = thread_res.json()["messages"]
+    echo_msgs = [m for m in msgs if m["wamid"] == "wamid.echo.12345"]
+    assert len(echo_msgs) == 1
+    assert echo_msgs[0]["source"] == "APP_ECHO"
+    assert thread_res.json()["conversation"]["is_window_open"] is False
+
+    # 4. Simulate Coexistence history sync webhook importing a fresh incoming customer image + caption ("Rete sir")
+    hist_payload = {
+        "object": "whatsapp_business_account",
+        "entry": [{
+            "changes": [{
+                "field": "history",
+                "value": {
+                    "metadata": {"display_phone_number": "919848071959"},
+                    "history": [{
+                        "metadata": {"phase": 0, "chunk_order": 1, "progress": 100},
+                        "threads": [{
+                            "id": "919885100933",
+                            "messages": [{
+                                "from": "919885100933",
+                                "id": "wamid.hist.img.1",
+                                "timestamp": str(int(time.time()) - 60),
+                                "type": "image",
+                                "image": {"id": "media_999", "mime_type": "image/jpeg", "caption": "Rete sir"},
+                            }],
+                        }],
+                    }],
+                },
+            }]
+        }],
+    }
+    raw_h = json.dumps(hist_payload).encode("utf-8")
+    sig_h = "sha256=" + hmac.new(b"mock_app_secret", raw_h, hashlib.sha256).hexdigest()
+    assert client.post("/api/webhooks/whatsapp", content=raw_h, headers={"X-Hub-Signature-256": sig_h, "Content-Type": "application/json"}).status_code == 200
+
+    thread_after = client.get(f"/api/inbox/conversations/{conv_id}/messages", headers=owner_headers).json()
+    assert thread_after["conversation"]["is_window_open"] is True
+    assert any(m["wamid"] == "wamid.hist.img.1" and m["caption"] == "Rete sir" for m in thread_after["messages"])
+
+    # 5. Superseded 0-submitted FAILED Wednesday campaign is excluded from default dashboard & reports
+    dash = client.get("/api/reports/dashboard-summary", headers=owner_headers).json()
+    assert dash["failed_messages"] == before_dash["failed_messages"] + 1
+    assert dash["superseded_failed_messages"] == (before_dash.get("superseded_failed_messages") or 0) + 2
+
+    rep_default = client.get("/api/reports/messages?status_tab=FAILED", headers=owner_headers).json()
+    assert rep_default["total"] == before_rep["total"] + 1
+
+    rep_with_sup = client.get("/api/reports/messages?status_tab=FAILED&include_superseded=true", headers=owner_headers).json()
+    assert rep_with_sup["total"] == before_sup["total"] + 3
+
+    # Direct campaign lookup still returns its rows even if superseded
+    rep_direct = client.get(f"/api/reports/messages?status_tab=FAILED&campaign_id={aborted_id}", headers=owner_headers).json()
+    assert rep_direct["total"] == 2
+
+    # 6. Archive endpoint RBAC: balaji_owner blocked (403), nexus_admin succeeds & sets CANCELLED
+    assert client.post(f"/api/campaigns/{valid_id}/archive", headers=owner_headers).status_code == 403
+    arch_res = client.post(f"/api/campaigns/{valid_id}/archive", headers=admin_headers)
+    assert arch_res.status_code == 200
+    assert arch_res.json()["status"] == "CANCELLED"
+
 

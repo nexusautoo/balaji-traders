@@ -30,6 +30,8 @@ class Settings(BaseSettings):
     # CORS — strict production origin + localhost only in development
     PRODUCTION_CORS_ORIGIN: str = "https://balaji-traders-one.vercel.app"
     BACKEND_CORS_ORIGINS: List[str] = [
+        "https://balajitraderhyd.in",
+        "https://www.balajitraderhyd.in",
         "https://balaji-traders-one.vercel.app",
         "http://localhost:5173",
         "http://localhost:3000",

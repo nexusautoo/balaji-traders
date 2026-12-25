@@ -26,6 +26,7 @@ def get_message_reports(
     campaign_id: Optional[int] = Query(None),
     category_id: Optional[int] = Query(None),
     search: Optional[str] = Query(None),
+    include_superseded: bool = Query(False),
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=250),
     db: Session = Depends(get_db),
@@ -40,6 +41,7 @@ def get_message_reports(
             campaign_id=campaign_id,
             category_id=category_id,
             search=search,
+            include_superseded=include_superseded,
             page=page,
             page_size=page_size,
         )
@@ -55,6 +57,7 @@ def export_message_reports_excel(
     campaign_id: Optional[int] = Query(None),
     category_id: Optional[int] = Query(None),
     search: Optional[str] = Query(None),
+    include_superseded: bool = Query(False),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -67,6 +70,7 @@ def export_message_reports_excel(
             campaign_id=campaign_id,
             category_id=category_id,
             search=search,
+            include_superseded=include_superseded,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))

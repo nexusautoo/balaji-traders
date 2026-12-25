@@ -2,7 +2,8 @@ import React, { useEffect, useState } from 'react';
 import { api } from '../services/api';
 import { CampaignSummary } from '../types';
 import { AuthImage } from '../components/AuthImage';
-import { Eye, History } from 'lucide-react';
+import { useAuth } from '../contexts/useAuth';
+import { Archive, Eye, History } from 'lucide-react';
 
 interface CampaignHistoryViewProps {
   onViewCampaignProgress: (campaignId: number) => void;
@@ -11,9 +12,24 @@ interface CampaignHistoryViewProps {
 export const CampaignHistoryView: React.FC<CampaignHistoryViewProps> = ({
   onViewCampaignProgress,
 }) => {
+  const { user } = useAuth();
+  const isSuperAdmin = user?.role === 'SUPER_ADMIN';
   const [campaigns, setCampaigns] = useState<CampaignSummary[]>([]);
   const [dayFilter, setDayFilter] = useState('');
   const [isLoading, setIsLoading] = useState(true);
+  const [archivingId, setArchivingId] = useState<number | null>(null);
+
+  const handleArchiveCampaign = async (campaignId: number) => {
+    setArchivingId(campaignId);
+    try {
+      const updated = await api.archiveCampaign(campaignId);
+      setCampaigns((prev) => prev.map((c) => (c.id === campaignId ? updated : c)));
+    } catch {
+      // handled gracefully
+    } finally {
+      setArchivingId(null);
+    }
+  };
 
   useEffect(() => {
     let active = true;
@@ -133,10 +149,12 @@ export const CampaignHistoryView: React.FC<CampaignHistoryViewProps> = ({
                             ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
                             : c.status === 'FAILED'
                             ? 'bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300'
+                            : c.status === 'CANCELLED'
+                            ? 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
                             : 'bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300'
                         }`}
                       >
-                        {c.status}
+                        {c.status === 'CANCELLED' ? 'ARCHIVED' : c.status}
                       </span>
                     </td>
                     <td className="px-4 py-3 text-slate-400 whitespace-nowrap">
@@ -149,13 +167,27 @@ export const CampaignHistoryView: React.FC<CampaignHistoryViewProps> = ({
                       })}
                     </td>
                     <td className="px-4 py-3 text-right">
-                      <button
-                        onClick={() => onViewCampaignProgress(c.id)}
-                        className="inline-flex items-center gap-1 rounded-lg bg-slate-100 dark:bg-slate-800 px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-blue-50 hover:text-blue-600 transition"
-                      >
-                        <Eye className="h-3.5 w-3.5" />
-                        <span>Report</span>
-                      </button>
+                      <div className="inline-flex items-center gap-1.5">
+                        {isSuperAdmin && c.status === 'FAILED' && (
+                          <button
+                            type="button"
+                            disabled={archivingId === c.id}
+                            onClick={() => void handleArchiveCampaign(c.id)}
+                            title="Archive aborted/superseded run from active KPIs"
+                            className="inline-flex items-center gap-1 rounded-lg bg-slate-100 dark:bg-slate-800 px-2 py-1.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-rose-50 hover:text-rose-600 transition disabled:opacity-50"
+                          >
+                            <Archive className="h-3.5 w-3.5" />
+                            <span>Archive</span>
+                          </button>
+                        )}
+                        <button
+                          onClick={() => onViewCampaignProgress(c.id)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-slate-100 dark:bg-slate-800 px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-blue-50 hover:text-blue-600 transition"
+                        >
+                          <Eye className="h-3.5 w-3.5" />
+                          <span>Report</span>
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))

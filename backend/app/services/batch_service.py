@@ -118,9 +118,10 @@ class BatchService:
             else:
                 unassigned_count += 1
 
-        # Fetch latest campaign per batch_day
+        # Fetch latest non-cancelled campaign per batch_day
         all_campaigns = db.query(Campaign).filter(
-            Campaign.batch_day.in_(BATCH_DAYS)
+            Campaign.batch_day.in_(BATCH_DAYS),
+            Campaign.status != "CANCELLED",
         ).order_by(Campaign.created_at.desc()).all()
 
         latest_by_day: Dict[str, Campaign] = {}

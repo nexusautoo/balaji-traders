@@ -50,7 +50,18 @@ async def verify_whatsapp_webhook(
     hub_mode: str = Query(None, alias="hub.mode"),
     hub_challenge: str = Query(None, alias="hub.challenge"),
     hub_verify_token: str = Query(None, alias="hub.verify_token"),
+    db: Session = Depends(get_db),
 ):
+    # Browser GET health inspection (no Meta challenge query params)
+    if hub_mode is None and hub_verify_token is None and hub_challenge is None:
+        return {
+            "status": "webhook_endpoint_ready",
+            "message": (
+                "Meta WhatsApp webhook endpoint is online. Configure this Callback URL and your "
+                "Verify Token in developers.facebook.com -> WhatsApp -> Configuration -> Webhook."
+            ),
+        }
+
     expected = settings.WHATSAPP_WEBHOOK_VERIFY_TOKEN or ""
 
     if (
@@ -59,11 +70,24 @@ async def verify_whatsapp_webhook(
         and hub_verify_token
         and hmac.compare_digest(hub_verify_token, expected)
     ):
+        _record_webhook_log(
+            db,
+            http_status=200,
+            signature_valid=True,
+            event_summary="Meta webhook GET subscription verification succeeded",
+        )
         return Response(
             content=hub_challenge or "",
             media_type="text/plain",
         )
 
+    _record_webhook_log(
+        db,
+        http_status=403,
+        signature_valid=False,
+        event_summary="Meta webhook GET verification failed",
+        error_detail=f"hub.mode={hub_mode!r}; verify token did not match WHATSAPP_WEBHOOK_VERIFY_TOKEN.",
+    )
     raise HTTPException(
         status_code=403,
         detail="Verification token mismatch",

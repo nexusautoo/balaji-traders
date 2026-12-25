@@ -180,8 +180,8 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
       value: summary.failed_messages.toLocaleString('en-IN'),
       subtitle:
         (summary.superseded_failed_messages ?? 0) > 0
-          ? `${summary.superseded_failed_messages} superseded 0-sent retries excluded`
-          : 'Check failure codes & retry',
+          ? `Active runs only (${summary.superseded_failed_messages} superseded excluded)`
+          : 'Active campaign delivery failures',
       icon: XCircle,
       tone: 'text-rose-600 bg-rose-50 dark:bg-rose-950/60 dark:text-rose-400',
       border: 'hover:border-rose-400',

@@ -834,4 +834,86 @@ def test_coexistence_echoes_history_new_chat_backfill_and_superseded_failed_excl
     assert arch_res.status_code == 200
     assert arch_res.json()["status"] == "CANCELLED"
 
+    # 7. Verify PARTIAL superseded weekday batch (submitted > 0 AND failed > 0) is also excluded by newer same-week run
+    gen2, db2 = _get_db_session()
+    try:
+        admin_user2 = db2.query(User).first()
+        c_partial_old = Campaign(
+            name="Thursday Partial Aborted",
+            batch_day="THURSDAY",
+            targeting_mode="BATCH",
+            week_key="2025-W49",
+            target_count=2,
+            status="PARTIAL",
+            created_by_id=admin_user2.id,
+        )
+        c_thurs_new = Campaign(
+            name="Thursday Replaced Live",
+            batch_day="THURSDAY",
+            targeting_mode="BATCH",
+            week_key="2025-W49",
+            target_count=2,
+            status="PARTIAL",
+            created_by_id=admin_user2.id,
+        )
+        db2.add_all([c_partial_old, c_thurs_new])
+        db2.flush()
+        db2.add_all([
+            WhatsAppMessage(
+                campaign_id=c_partial_old.id,
+                customer_id=cust_id,
+                customer_name_snapshot="Khammam Coexistence Client",
+                phone_number="919885100933",
+                message_type="TEXT",
+                content_preview="Partial old ok",
+                whatsapp_message_id="wamid.partial.old.1",
+                status="DELIVERED",
+            ),
+            WhatsAppMessage(
+                campaign_id=c_partial_old.id,
+                customer_id=cust2_id,
+                customer_name_snapshot="Khammam Coexistence Client 2",
+                phone_number="919999888777",
+                message_type="TEXT",
+                content_preview="Partial old failed",
+                status="FAILED",
+                failure_reason="[131026] Old partial failure",
+            ),
+            WhatsAppMessage(
+                campaign_id=c_thurs_new.id,
+                customer_id=cust_id,
+                customer_name_snapshot="Khammam Coexistence Client",
+                phone_number="919885100933",
+                message_type="TEXT",
+                content_preview="Thurs new delivered",
+                whatsapp_message_id="wamid.thurs.new.1",
+                status="DELIVERED",
+            ),
+            WhatsAppMessage(
+                campaign_id=c_thurs_new.id,
+                customer_id=cust2_id,
+                customer_name_snapshot="Khammam Coexistence Client 2",
+                phone_number="919999888777",
+                message_type="TEXT",
+                content_preview="Thurs new failed",
+                status="FAILED",
+                failure_reason="[131026] Active failure",
+            ),
+        ])
+        db2.commit()
+    finally:
+        try:
+            next(gen2)
+        except StopIteration:
+            pass
+
+    # valid_id (1 failed) was archived -> -1; c_partial_old (1 failed) excluded -> +0; c_thurs_new (1 failed) active -> +1 => equals before_dash["failed_messages"] + 1
+    dash_after_partial = client.get("/api/reports/dashboard-summary", headers=owner_headers).json()
+    assert dash_after_partial["failed_messages"] == before_dash["failed_messages"] + 1
+
+    # 8. Webhook GET endpoint without query params returns ready JSON instead of error
+    wh_get_ready = client.get("/api/webhooks/whatsapp")
+    assert wh_get_ready.status_code == 200
+    assert wh_get_ready.json()["status"] == "webhook_endpoint_ready"
+
 

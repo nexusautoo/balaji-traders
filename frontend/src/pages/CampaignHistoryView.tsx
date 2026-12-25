@@ -168,12 +168,12 @@ export const CampaignHistoryView: React.FC<CampaignHistoryViewProps> = ({
                     </td>
                     <td className="px-4 py-3 text-right">
                       <div className="inline-flex items-center gap-1.5">
-                        {isSuperAdmin && c.status === 'FAILED' && (
+                        {isSuperAdmin && c.status !== 'CANCELLED' && (
                           <button
                             type="button"
                             disabled={archivingId === c.id}
                             onClick={() => void handleArchiveCampaign(c.id)}
-                            title="Archive aborted/superseded run from active KPIs"
+                            title="Archive superseded/old run from active Dashboard & default Reports"
                             className="inline-flex items-center gap-1 rounded-lg bg-slate-100 dark:bg-slate-800 px-2 py-1.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-rose-50 hover:text-rose-600 transition disabled:opacity-50"
                           >
                             <Archive className="h-3.5 w-3.5" />

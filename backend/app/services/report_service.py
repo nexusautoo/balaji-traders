@@ -81,9 +81,11 @@ WEEKDAY_BATCH_SET = {"MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SA
 
 def _get_excluded_campaign_ids(db: Session, include_superseded: bool = False) -> Set[int]:
     """
-    Identify CANCELLED campaigns and superseded 0-submitted FAILED runs (e.g. aborted pre-fix
-    template param runs that were later re-sent cleanly), so old dead retry rows do not inflate
-    active Dashboard Failed counters or default Message Reports.
+    Identify CANCELLED campaigns and any superseded aborted/partial runs so dead retry rows
+    (whether 0-submitted FAILED runs OR partial aborted retries replaced by a newer batch run
+    in the same week) do not inflate active Dashboard KPIs or default Message Reports.
+    Computes actual status counts directly from WhatsAppMessage rather than relying on cached
+    Campaign counter columns.
     """
     if include_superseded:
         return set()
@@ -91,57 +93,97 @@ def _get_excluded_campaign_ids(db: Session, include_superseded: bool = False) ->
     camps = db.query(
         Campaign.id,
         Campaign.batch_day,
+        Campaign.week_key,
         Campaign.category_name,
         Campaign.status,
-        Campaign.submitted_count,
-        Campaign.delivered_count,
-        Campaign.read_count,
-        Campaign.failed_count,
         Campaign.created_at,
     ).all()
+    if not camps:
+        return set()
+
+    # Compute exact live submitted/delivered/failed counts directly from WhatsAppMessage rows
+    msg_rows = (
+        db.query(WhatsAppMessage.campaign_id, WhatsAppMessage.status, func.count(WhatsAppMessage.id))
+        .filter(WhatsAppMessage.campaign_id.isnot(None))
+        .group_by(WhatsAppMessage.campaign_id, WhatsAppMessage.status)
+        .all()
+    )
+    stats_by_camp: Dict[int, Dict[str, int]] = {}
+    for cid, st_raw, cnt in msg_rows:
+        entry = stats_by_camp.setdefault(int(cid), {"submitted": 0, "delivered": 0, "failed": 0})
+        st = str(st_raw or "").upper()
+        n = int(cnt or 0)
+        if st in ("SUBMITTED", "SENT", "DELIVERED", "READ"):
+            entry["submitted"] += n
+        if st in ("DELIVERED", "READ"):
+            entry["delivered"] += n
+        if st == "FAILED":
+            entry["failed"] += n
+
+    def _is_newer(later, earlier) -> bool:
+        if later.created_at and earlier.created_at:
+            if later.created_at > earlier.created_at:
+                return True
+            if later.created_at < earlier.created_at:
+                return False
+        return later.id > earlier.id
 
     excluded: Set[int] = set()
-    active_success_runs = []
+    active_runs = []
     for c in camps:
         st = (c.status or "").upper()
+        counts = stats_by_camp.get(c.id, {"submitted": 0, "delivered": 0, "failed": 0})
         if st == "CANCELLED":
             excluded.add(c.id)
-        elif st != "FAILED" or (c.submitted_count or 0) > 0 or (c.delivered_count or 0) > 0 or (c.read_count or 0) > 0:
-            if (c.submitted_count or 0) > 0 or (c.delivered_count or 0) > 0:
-                active_success_runs.append(c)
+        elif counts["submitted"] > 0 or counts["delivered"] > 0:
+            active_runs.append((c, counts))
 
     for c in camps:
         if c.id in excluded:
             continue
-        st = (c.status or "").upper()
-        if (
-            st == "FAILED"
-            and (c.submitted_count or 0) == 0
-            and (c.delivered_count or 0) == 0
-            and (c.read_count or 0) == 0
-            and (c.failed_count or 0) > 0
-        ):
-            c_day = (c.batch_day or "").upper()
-            c_cat = (c.category_name or "").strip().lower()
-            is_superseded = False
-            for later in active_success_runs:
-                if later.created_at and c.created_at and later.created_at <= c.created_at and later.id <= c.id:
-                    continue
-                if later.id <= c.id and not (later.created_at and c.created_at and later.created_at > c.created_at):
+        counts = stats_by_camp.get(c.id, {"submitted": 0, "delivered": 0, "failed": 0})
+        c_sub = counts["submitted"]
+        c_del = counts["delivered"]
+        c_fail = counts["failed"]
+        c_day = (c.batch_day or "").upper()
+        c_week = (c.week_key or "").strip()
+        c_cat = (c.category_name or "").strip().lower()
+
+        if c_fail <= 0:
+            continue
+
+        # 1. Any completely dead/aborted run (0 submitted, 0 delivered, >0 failed) before ANY newer working run
+        if c_sub == 0 and c_del == 0:
+            if any(_is_newer(later, c) for later, _ in active_runs):
+                excluded.add(c.id)
+                continue
+
+        # 2. Any older weekday batch run replaced in the SAME (batch_day, week_key) by a newer working run
+        #    (matches how Mon-Sat cards only reflect the latest run per batch_day)
+        if c_day in WEEKDAY_BATCH_SET:
+            for later, l_counts in active_runs:
+                if not _is_newer(later, c):
                     continue
                 l_day = (later.batch_day or "").upper()
+                l_week = (later.week_key or "").strip()
+                same_week = (c_week == l_week) or (not c_week) or (not l_week)
+                if l_day == c_day and same_week and (
+                    l_counts["submitted"] >= c_sub or c_fail > c_sub
+                ):
+                    excluded.add(c.id)
+                    break
+            if c.id in excluded:
+                continue
+
+        # 3. Any majority-failed non-batch run later replaced by a working same-category/working run
+        if c_day not in WEEKDAY_BATCH_SET and c_fail > c_sub:
+            for later, _ in active_runs:
+                if not _is_newer(later, c):
+                    continue
                 l_cat = (later.category_name or "").strip().lower()
-                if c_day in WEEKDAY_BATCH_SET and l_day == c_day:
-                    is_superseded = True
+                if (c_cat and l_cat == c_cat) or (not c_cat):
+                    excluded.add(c.id)
                     break
-                if c_cat and l_cat == c_cat:
-                    is_superseded = True
-                    break
-                if c_day not in WEEKDAY_BATCH_SET and not c_cat:
-                    is_superseded = True
-                    break
-            if is_superseded:
-                excluded.add(c.id)
 
     return excluded
 

@@ -551,11 +551,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ triggerToast }) => {
         </div>
 
         {webhookLogs.length === 0 ? (
-          <p className="text-xs text-slate-500">
-            No webhook deliveries logged yet since this upgrade. Verify Meta App Webhook Callback URL is{' '}
-            <code className="font-mono font-semibold">https://balaji-traders-cr2r.onrender.com/api/webhooks/whatsapp</code>{' '}
-            and subscribed to <code className="font-mono font-semibold">messages</code>.
-          </p>
+          <div className="space-y-2 text-xs text-slate-600 dark:text-slate-300">
+            <p>
+              No webhook events logged yet since this upgrade went live. Once configured, every incoming customer reply and WhatsApp delivery status from today/tomorrow onward will log here automatically.
+            </p>
+            <div className="rounded-lg border border-blue-200 bg-blue-50/70 p-3 text-[11px] text-blue-950 dark:border-blue-900 dark:bg-blue-950/30 dark:text-blue-200 space-y-1">
+              <p className="font-bold">Where to check on Meta (not Meta Business Suite — use Meta Developers):</p>
+              <p>1. Open <code className="font-mono">developers.facebook.com/apps</code> &rarr; your App &rarr; <strong>WhatsApp &rarr; Configuration &rarr; Webhook</strong>.</p>
+              <p>2. Callback URL: <code className="font-mono font-semibold">https://balaji-traders-cr2r.onrender.com/api/webhooks/whatsapp</code> (note: opening this URL in Chrome shows ready status — only Meta sends verification/webhook params).</p>
+              <p>3. Under <strong>Webhook fields &rarr; Manage</strong>, subscribe to <code className="font-mono font-semibold">messages</code> (and <code className="font-mono font-semibold">smb_message_echoes</code> / <code className="font-mono font-semibold">history</code> if WhatsApp Business App Coexistence is connected).</p>
+            </div>
+          </div>
         ) : (
           <div className="overflow-x-auto max-h-60 rounded-lg border border-slate-200 dark:border-slate-800">
             <table className="w-full text-left text-[11px]">

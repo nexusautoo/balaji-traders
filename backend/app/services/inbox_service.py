@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session, joinedload
 from app.integrations.whatsapp_provider import (
     TemplateValidationError,
     get_whatsapp_provider,
+    is_valid_e164_digits,
     is_valid_phone,
     normalize_phone_number,
     validate_and_build_template_components,
@@ -318,17 +319,17 @@ class InboxService:
             received_at=datetime.datetime.utcnow(),
             is_read_by_staff=False,
         )
-        db.add(msg_row)
         try:
-            db.flush()
+            with db.begin_nested():
+                db.add(msg_row)
+                db.flush()
         except IntegrityError:
-            db.rollback()
             return None
 
         # Create real in-app notification for both roles
         db.add(SystemNotification(
             recipient_role="ALL",
-            title=f"New WhatsApp reply from {display_name}",
+            title=f"New WhatsApp reply from {display_name}"[:250],
             message=f"{from_phone}: {parsed['preview'][:160]}",
             category="INBOX",
             is_read=False,
@@ -346,7 +347,7 @@ class InboxService:
         if not cust:
             raise ValueError("Customer not found.")
         phone = cust.normalized_phone or normalize_phone_number(cust.mobile)
-        if not is_valid_phone(phone):
+        if not is_valid_e164_digits(phone):
             raise ValueError("Customer does not have a valid WhatsApp mobile number.")
 
         conv = db.query(Conversation).filter(Conversation.phone_number == phone).first()

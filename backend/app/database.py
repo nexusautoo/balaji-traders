@@ -158,12 +158,23 @@ def ensure_schema_migrations(target_engine=None):
             except Exception:
                 pass
 
-        # On PostgreSQL, allow test / inbox messages without a CRM customer
+        # On PostgreSQL, allow test / inbox messages without a CRM customer and widen wamid columns
         if is_pg and "whatsapp_messages" in existing_tables:
             conn.execute(text(
                 "ALTER TABLE whatsapp_messages "
                 "ALTER COLUMN customer_id DROP NOT NULL"
             ))
+            try:
+                conn.execute(text("ALTER TABLE whatsapp_messages ALTER COLUMN whatsapp_message_id TYPE VARCHAR(255)"))
+            except Exception:
+                pass
+
+        if is_pg and "inbox_messages" in existing_tables:
+            for col_widen in ("wamid", "media_id", "media_mime_type"):
+                try:
+                    conn.execute(text(f"ALTER TABLE inbox_messages ALTER COLUMN {col_widen} TYPE VARCHAR(255)"))
+                except Exception:
+                    pass
 
 
 def backup_sqlite_database(backup_dir: Optional[str] = None, keep_last: int = 14) -> Optional[str]:

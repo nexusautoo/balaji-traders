@@ -267,6 +267,27 @@ export const api = {
 
   getSettingsDiagnostics: () => request<any>('/settings/diagnostics'),
 
+  getWebhookLogs: () => request<any[]>('/settings/webhook-logs'),
+
+  downloadCustomerImportTemplate: async () => {
+    const token = getAuthToken();
+    const response = await fetch(`${API_BASE}/customers/import-template.xlsx`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!response.ok) {
+      throw new ApiError('Failed to download sample Excel template', response.status);
+    }
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'Balaji_Customer_Import_Template.xlsx';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  },
+
   createDatabaseBackup: () =>
     request<any>('/settings/backup', { method: 'POST' }),
 

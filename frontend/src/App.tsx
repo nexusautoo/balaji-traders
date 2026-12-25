@@ -22,6 +22,7 @@ import { CustomersView } from './pages/admin/CustomersView';
 import { SettingsView } from './pages/admin/SettingsView';
 import { OwnerAccountView } from './pages/owner/OwnerAccountView';
 import { MessageReportsView } from './pages/MessageReportsView';
+import { BalajiCampaignsView } from './pages/BalajiCampaignsView';
 
 interface Toast {
   id: string;
@@ -123,7 +124,7 @@ const MainApp: React.FC = () => {
   }, []);
 
   const navigateTo = useCallback((tab: string, campaignId: number | null = null, replace: boolean = false) => {
-    const adminOnlyTabs = new Set(['compose', 'batches', 'legacy_customers']);
+    const adminOnlyTabs = new Set(['compose', 'legacy_customers']);
     const safeTab = !isSuperAdmin && adminOnlyTabs.has(tab) ? 'dashboard' : tab;
     setCurrentTab(safeTab);
     if (safeTab === 'progress') {
@@ -338,6 +339,7 @@ const MainApp: React.FC = () => {
               setCustomersBalajiOnly(Boolean(opts?.addedByBalaji));
               navigateTo('customers');
             }}
+            onViewCampaignProgress={handleOpenCampaignProgress}
             notifications={notifications}
             onSelectNotification={handleSelectNotification}
             triggerToast={triggerToast}
@@ -411,24 +413,8 @@ const MainApp: React.FC = () => {
             triggerToast={triggerToast}
           />
         ) : (
-          <DashboardOverview
-            onNavigateTab={(tab) => navigateTo(tab)}
-            onOpenInboxFilter={(filter, convId) => {
-              setInboxFilter(filter);
-              setInboxConversationId(convId ?? null);
-              navigateTo('inbox');
-            }}
-            onOpenReportsTab={(statusTab) => {
-              setReportsStatusTab(statusTab);
-              navigateTo('reports');
-            }}
-            onOpenCustomersFilter={(opts) => {
-              setCustomersCategoryFilter('');
-              setCustomersBalajiOnly(Boolean(opts?.addedByBalaji));
-              navigateTo('customers');
-            }}
-            notifications={notifications}
-            onSelectNotification={handleSelectNotification}
+          <BalajiCampaignsView
+            onViewCampaignProgress={handleOpenCampaignProgress}
             triggerToast={triggerToast}
           />
         );

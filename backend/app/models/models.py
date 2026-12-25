@@ -307,8 +307,8 @@ class WhatsAppMessage(Base):
     )
 
     content_preview = Column(Text, nullable=False)
-    whatsapp_message_id = Column(String(120), nullable=True, index=True)
-    meta_media_id = Column(String(100), nullable=True)
+    whatsapp_message_id = Column(String(255), nullable=True, index=True)
+    meta_media_id = Column(String(160), nullable=True)
 
     status = Column(
         String(50),
@@ -464,12 +464,12 @@ class InboxMessage(Base):
     conversation_id = Column(Integer, ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False, index=True)
     customer_id = Column(Integer, ForeignKey("customers.id", ondelete="SET NULL"), nullable=True, index=True)
     phone_number = Column(String(50), nullable=False, index=True)
-    wamid = Column(String(160), unique=True, index=True, nullable=False)
+    wamid = Column(String(255), unique=True, index=True, nullable=False)
     message_type = Column(String(40), default="text", nullable=False)
     text_body = Column(Text, nullable=True)
     caption = Column(Text, nullable=True)
-    media_id = Column(String(160), nullable=True)
-    media_mime_type = Column(String(120), nullable=True)
+    media_id = Column(String(255), nullable=True)
+    media_mime_type = Column(String(255), nullable=True)
     media_filename = Column(String(255), nullable=True)
     media_sha256 = Column(String(128), nullable=True)
     interactive_payload = Column(JSON, nullable=True)
@@ -481,3 +481,16 @@ class InboxMessage(Base):
 
     conversation = relationship("Conversation", back_populates="incoming_messages")
     customer = relationship("Customer")
+
+
+class WebhookEventLog(Base):
+    __tablename__ = "webhook_event_logs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    http_status = Column(Integer, nullable=False, default=200)
+    signature_valid = Column(Boolean, nullable=True)
+    messages_count = Column(Integer, default=0)
+    statuses_count = Column(Integer, default=0)
+    event_summary = Column(String(255), nullable=True)
+    error_detail = Column(Text, nullable=True)
+    received_at = Column(DateTime, default=datetime.datetime.utcnow, index=True)

@@ -1,9 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import { api } from '../../services/api';
-import { MessageTemplate } from '../../types';
+import { MessageTemplate, WebhookEventLogItem } from '../../types';
 import {
   Radio, Save, Lock, HardDrive, ShieldAlert,
-  FileText, RefreshCw, Send, PlugZap
+  FileText, RefreshCw, Send, PlugZap, Activity
 } from 'lucide-react';
 
 interface SettingsViewProps {
@@ -16,6 +16,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ triggerToast }) => {
   const [appSecretInput, setAppSecretInput] = useState('');
   const [diagnostics, setDiagnostics] = useState<any>(null);
   const [templates, setTemplates] = useState<MessageTemplate[]>([]);
+  const [webhookLogs, setWebhookLogs] = useState<WebhookEventLogItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
   const [isTestingMeta, setIsTestingMeta] = useState(false);
@@ -37,14 +38,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ triggerToast }) => {
   const fetchSettings = async () => {
     setIsLoading(true);
     try {
-      const [res, diag, tmpls] = await Promise.all([
+      const [res, diag, tmpls, wLogs] = await Promise.all([
         api.getSettings(),
         api.getSettingsDiagnostics().catch(() => null),
         api.getTemplates().catch(() => []),
+        api.getWebhookLogs().catch(() => []),
       ]);
       setSettingsData(res);
       setDiagnostics(diag);
       setTemplates(tmpls);
+      setWebhookLogs(wLogs);
     } catch {
       // handled cleanly
     } finally {
@@ -56,15 +59,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ triggerToast }) => {
     let active = true;
     (async () => {
       try {
-        const [res, diag, tmpls] = await Promise.all([
+        const [res, diag, tmpls, wLogs] = await Promise.all([
           api.getSettings(),
           api.getSettingsDiagnostics().catch(() => null),
           api.getTemplates().catch(() => []),
+          api.getWebhookLogs().catch(() => []),
         ]);
         if (!active) return;
         setSettingsData(res);
         setDiagnostics(diag);
         setTemplates(tmpls);
+        setWebhookLogs(wLogs);
       } catch {
         // handled cleanly
       } finally {
@@ -223,9 +228,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ triggerToast }) => {
             )}
           </div>
 
-          <div className="mt-3 grid grid-cols-2 sm:grid-cols-5 gap-2 text-[11px]">
+          <div className="mt-3 grid grid-cols-2 sm:grid-cols-6 gap-2 text-[11px]">
             <div className={`rounded-lg px-2.5 py-1.5 border ${diagnostics.meta_token_configured ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:bg-emerald-950/30 dark:border-emerald-900 dark:text-emerald-300' : 'border-slate-200 bg-slate-50 text-slate-600 dark:bg-slate-800 dark:border-slate-700 dark:text-slate-400'}`}>
               Token: <strong>{diagnostics.meta_token_configured ? 'Ready' : 'Missing'}</strong>
+            </div>
+            <div className={`rounded-lg px-2.5 py-1.5 border ${diagnostics.meta_app_secret_configured ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:bg-emerald-950/30 dark:border-emerald-900 dark:text-emerald-300' : 'border-rose-200 bg-rose-50 text-rose-800 dark:bg-rose-950/30 dark:border-rose-900 dark:text-rose-300'}`}>
+              App Secret: <strong>{diagnostics.meta_app_secret_configured ? 'Ready' : 'Missing'}</strong>
             </div>
             <div className={`rounded-lg px-2.5 py-1.5 border ${diagnostics.phone_number_id_configured ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:bg-emerald-950/30 dark:border-emerald-900 dark:text-emerald-300' : 'border-slate-200 bg-slate-50 text-slate-600 dark:bg-slate-800 dark:border-slate-700 dark:text-slate-400'}`}>
               Phone ID: <strong>{diagnostics.phone_number_id_configured ? 'Ready' : 'Missing'}</strong>
@@ -240,6 +248,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ triggerToast }) => {
               Image Template: <strong>{diagnostics.image_template_approved ? 'Approved' : 'Pending'}</strong>
             </div>
           </div>
+
+          {diagnostics.requested_provider === 'meta' && !diagnostics.meta_app_secret_configured && (
+            <div className="mt-3 flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 p-2.5 text-xs text-rose-800 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-200">
+              <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5" />
+              <span>
+                <strong>Incoming WhatsApp Replies Blocked (HTTP 403):</strong> Meta App Secret (<code className="font-mono font-bold">WHATSAPP_APP_SECRET</code>) is missing. Paste your App Secret from Meta App Dashboard &rarr; App Settings &rarr; Basic below so incoming customer replies and delivery statuses are accepted!
+              </span>
+            </div>
+          )}
 
           {diagnostics.requested_provider === 'meta' && !diagnostics.meta_token_configured && (
             <div className="mt-3 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-2.5 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200">
@@ -512,6 +529,73 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ triggerToast }) => {
             </div>
           ))}
         </div>
+      </div>
+
+      {/* Recent Webhook Deliveries Diagnostic */}
+      <div className="rounded-xl border border-slate-200 bg-white p-4 sm:p-6 shadow-xs dark:border-slate-800 dark:bg-slate-900 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3 dark:border-slate-800">
+          <div className="flex items-center gap-2">
+            <Activity className="h-5 w-5 text-emerald-600 dark:text-emerald-400" />
+            <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+              Recent Meta Webhook Deliveries (Diagnostics)
+            </h3>
+          </div>
+          <button
+            type="button"
+            onClick={fetchSettings}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-semibold text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300"
+          >
+            <RefreshCw className="h-3 w-3" />
+            <span>Refresh</span>
+          </button>
+        </div>
+
+        {webhookLogs.length === 0 ? (
+          <p className="text-xs text-slate-500">
+            No webhook deliveries logged yet since this upgrade. Verify Meta App Webhook Callback URL is{' '}
+            <code className="font-mono font-semibold">https://balaji-traders-cr2r.onrender.com/api/webhooks/whatsapp</code>{' '}
+            and subscribed to <code className="font-mono font-semibold">messages</code>.
+          </p>
+        ) : (
+          <div className="overflow-x-auto max-h-60 rounded-lg border border-slate-200 dark:border-slate-800">
+            <table className="w-full text-left text-[11px]">
+              <thead className="bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                <tr>
+                  <th className="px-3 py-2 font-semibold">Time (IST)</th>
+                  <th className="px-3 py-2 font-semibold">HTTP</th>
+                  <th className="px-3 py-2 font-semibold">HMAC</th>
+                  <th className="px-3 py-2 font-semibold">Summary</th>
+                  <th className="px-3 py-2 font-semibold">Error</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {webhookLogs.map((w) => (
+                  <tr key={w.id}>
+                    <td className="px-3 py-1.5 whitespace-nowrap text-slate-500">
+                      {new Date(w.received_at.endsWith('Z') ? w.received_at : `${w.received_at}Z`).toLocaleString('en-IN', {
+                        day: 'numeric',
+                        month: 'short',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                        timeZone: 'Asia/Kolkata',
+                      })}
+                    </td>
+                    <td className="px-3 py-1.5 font-mono font-bold">
+                      <span className={w.http_status === 200 ? 'text-emerald-600' : 'text-rose-600'}>
+                        {w.http_status}
+                      </span>
+                    </td>
+                    <td className="px-3 py-1.5">
+                      {w.signature_valid === true ? 'Valid' : w.signature_valid === false ? 'Failed' : '-'}
+                    </td>
+                    <td className="px-3 py-1.5">{w.event_summary || '-'}</td>
+                    <td className="px-3 py-1.5 text-rose-600">{w.error_detail || '-'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
 
       {/* Super Admin Password */}

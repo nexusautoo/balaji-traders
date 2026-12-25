@@ -360,6 +360,7 @@ class CategoryCustomerService:
         if search and search.strip():
             q = search.strip().lower()
             q_digits = re.sub(r"[^\d]", "", q)
+            use_phone_digits = len(q_digits) >= 4 or bool(re.fullmatch(r"[\d\s+\-()]+", q))
             filtered = [
                 c for c in filtered
                 if q in (c.customer_name or "").lower()
@@ -368,7 +369,7 @@ class CategoryCustomerService:
                 or q in (c.notes or "").lower()
                 or q in (c.mobile or "").lower()
                 or q in (c.normalized_phone or "").lower()
-                or (q_digits and q_digits in (c.normalized_phone or ""))
+                or (use_phone_digits and q_digits and q_digits in (c.normalized_phone or ""))
             ]
 
         total_filtered = len(filtered)

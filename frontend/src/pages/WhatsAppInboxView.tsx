@@ -26,6 +26,8 @@ import {
   Sparkles,
   Loader2,
   FlaskConical,
+  Plus,
+  ShieldAlert,
 } from 'lucide-react';
 
 interface WhatsAppInboxViewProps {
@@ -71,6 +73,11 @@ export const WhatsAppInboxView: React.FC<WhatsAppInboxViewProps> = ({
 
   const [replyText, setReplyText] = useState('');
   const [isSendingReply, setIsSendingReply] = useState(false);
+  const [sendError, setSendError] = useState<string | null>(null);
+
+  const [newChatOpen, setNewChatOpen] = useState(false);
+  const [customerSearch, setCustomerSearch] = useState('');
+  const [customerResults, setCustomerResults] = useState<Array<{ id: number; customer_name: string; normalized_phone: string; is_phone_valid: boolean }>>([]);
 
   const [approvedTemplates, setApprovedTemplates] = useState<ApprovedInboxTemplate[]>([]);
   const [selectedTemplateId, setSelectedTemplateId] = useState<number | ''>('');
@@ -222,6 +229,7 @@ export const WhatsAppInboxView: React.FC<WhatsAppInboxViewProps> = ({
     e.preventDefault();
     if (!selectedConvId || !replyText.trim() || !isWindowCurrentlyOpen || isSendingReply) return;
     setIsSendingReply(true);
+    setSendError(null);
     try {
       await api.sendInboxReply(selectedConvId, replyText.trim());
       setReplyText('');
@@ -230,7 +238,9 @@ export const WhatsAppInboxView: React.FC<WhatsAppInboxViewProps> = ({
         loadConversations(true),
       ]);
     } catch (err: any) {
-      triggerToast(err?.message || 'Failed to send reply', 'error');
+      const msg = err?.message || 'Failed to send reply';
+      setSendError(msg);
+      triggerToast(msg, 'error');
       await loadThread(selectedConvId, false, true);
     } finally {
       setIsSendingReply(false);
@@ -241,6 +251,7 @@ export const WhatsAppInboxView: React.FC<WhatsAppInboxViewProps> = ({
     e.preventDefault();
     if (!selectedConvId || !selectedTemplate || isSendingTemplate) return;
     setIsSendingTemplate(true);
+    setSendError(null);
     try {
       await api.sendInboxTemplate(selectedConvId, {
         template_id: selectedTemplate.id,
@@ -256,9 +267,39 @@ export const WhatsAppInboxView: React.FC<WhatsAppInboxViewProps> = ({
         loadConversations(true),
       ]);
     } catch (err: any) {
-      triggerToast(err?.message || 'Failed to send template message', 'error');
+      const msg = err?.message || 'Failed to send template message';
+      setSendError(msg);
+      triggerToast(msg, 'error');
     } finally {
       setIsSendingTemplate(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!newChatOpen) return;
+    let active = true;
+    (async () => {
+      try {
+        const res = await api.getCustomers({ search: customerSearch.trim() || undefined, page_size: 20 });
+        if (active) setCustomerResults(res.items || []);
+      } catch {
+        // ignore
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [newChatOpen, customerSearch]);
+
+  const handleStartChatWithCustomer = async (customerId: number) => {
+    try {
+      const res = await api.openCustomerConversation(customerId);
+      setNewChatOpen(false);
+      await loadConversations(true);
+      setSelectedConvId(res.conversation_id);
+      setSendError(null);
+    } catch (err: any) {
+      triggerToast(err?.message || 'Failed to open chat', 'error');
     }
   };
 
@@ -337,6 +378,14 @@ export const WhatsAppInboxView: React.FC<WhatsAppInboxViewProps> = ({
               <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
                 <Radio className="h-3 w-3" /> Live
               </span>
+              <button
+                type="button"
+                onClick={() => setNewChatOpen(true)}
+                className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2 py-1 text-[10px] font-bold text-blue-700 hover:bg-blue-100 dark:border-blue-900 dark:bg-blue-950/60 dark:text-blue-300"
+              >
+                <Plus className="h-3 w-3" />
+                <span>New Chat</span>
+              </button>
               {readiness?.effective_provider === 'mock' && (
                 <button
                   type="button"
@@ -349,6 +398,15 @@ export const WhatsAppInboxView: React.FC<WhatsAppInboxViewProps> = ({
               )}
             </div>
           </div>
+
+          {readiness?.effective_provider === 'meta' && readiness?.meta_app_secret_configured === false && (
+            <div className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11px] text-rose-800 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-200 flex items-start gap-1.5">
+              <ShieldAlert className="h-3.5 w-3.5 shrink-0 mt-0.5 text-rose-600" />
+              <span>
+                <strong>Meta App Secret missing:</strong> Configure <code className="font-mono">WHATSAPP_APP_SECRET</code> in Settings/Render so incoming replies aren&apos;t rejected with HTTP 403.
+              </span>
+            </div>
+          )}
 
           <div className="relative">
             <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
@@ -638,6 +696,12 @@ export const WhatsAppInboxView: React.FC<WhatsAppInboxViewProps> = ({
 
             {/* Bottom Composer: Free-form inside 24h window OR Locked + Template Fallback when expired */}
             <div className="bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 p-3.5 space-y-3">
+              {sendError && (
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-200">
+                  <span>{sendError}</span>
+                  <button type="button" onClick={() => setSendError(null)} className="text-[10px] font-bold underline">Dismiss</button>
+                </div>
+              )}
               {isWindowCurrentlyOpen ? (
                 <form onSubmit={handleSendFreeformReply} className="flex items-end gap-2">
                   <textarea
@@ -786,6 +850,38 @@ export const WhatsAppInboxView: React.FC<WhatsAppInboxViewProps> = ({
           </>
         )}
       </div>
+
+      {/* Start / Open Chat with CRM Customer Modal */}
+      <Modal
+        isOpen={newChatOpen}
+        onClose={() => setNewChatOpen(false)}
+        title="Open Customer WhatsApp Thread"
+        subtitle="Select any customer to view campaign/message history or send an approved template"
+        maxWidth="md"
+      >
+        <div className="space-y-3">
+          <input
+            type="text"
+            value={customerSearch}
+            onChange={(e) => setCustomerSearch(e.target.value)}
+            placeholder="Search customer name or phone..."
+            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+          />
+          <div className="max-h-72 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 rounded-xl border border-slate-200 dark:border-slate-800">
+            {customerResults.map((c) => (
+              <button
+                key={c.id}
+                type="button"
+                onClick={() => void handleStartChatWithCustomer(c.id)}
+                className="w-full flex items-center justify-between px-3 py-2.5 text-left text-xs hover:bg-slate-50 dark:hover:bg-slate-800"
+              >
+                <span className="font-semibold text-slate-900 dark:text-white">{c.customer_name}</span>
+                <span className="font-mono text-slate-500">+{c.normalized_phone}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      </Modal>
 
       {/* Sandbox Incoming Reply Simulator Modal */}
       <Modal

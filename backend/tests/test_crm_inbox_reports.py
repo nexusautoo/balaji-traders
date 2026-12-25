@@ -561,3 +561,57 @@ def test_category_campaign_132000_validation_reports_and_xlsx_exports(client, ow
         assert key in djson
     assert djson["read_messages"] >= 1
     assert djson["failed_messages"] >= 1
+
+
+def test_excel_auto_categorization_template_and_webhook_logs(client, admin_headers, owner_headers):
+    # 1. Sample Excel import template downloads cleanly
+    tmpl_res = client.get("/api/customers/import-template.xlsx", headers=admin_headers)
+    assert tmpl_res.status_code == 200
+    wb = openpyxl.load_workbook(io.BytesIO(tmpl_res.content))
+    ws = wb.active
+    assert [ws.cell(row=1, column=c).value for c in range(1, 4)] == [
+        "Customer Name",
+        "Phone Number",
+        "Category",
+    ]
+
+    # 2. Import CSV with Category column (including a brand-new category) + default category
+    cats = client.get("/api/categories", headers=admin_headers).json()["categories"]
+    wholesale_cat = next(c for c in cats if c["name"] == "Wholesale Customers")
+
+    csv_content = (
+        "Customer Name,Phone Number,Category,City\n"
+        "Excel Cat Buyer 1,9849200001,\"Fujifilm Processing Chemicals, Custom Excel Segment\",Hyderabad\n"
+        "Excel Cat Buyer 2,9849200002,,Secunderabad\n"
+    ).encode("utf-8")
+
+    imp_res = client.post(
+        "/api/batches/import",
+        files={"file": ("categorized_buyers.csv", csv_content, "text/csv")},
+        data={"category_ids": str(wholesale_cat["id"]), "assign_to_weekday_batches": "false"},
+        headers=admin_headers,
+    )
+    assert imp_res.status_code == 200
+    imp_json = imp_res.json()
+    assert imp_json["imported_count"] == 2
+    assert imp_json["auto_created_categories"] >= 1
+
+    # Verify Buyer 1 got Wholesale Customers + Fujifilm Processing Chemicals + Custom Excel Segment
+    search_b1 = client.get("/api/customers?search=Excel%20Cat%20Buyer%201", headers=owner_headers).json()
+    assert search_b1["total"] == 1
+    b1_cat_names = {c["name"] for c in search_b1["items"][0]["categories"]}
+    assert "Wholesale Customers" in b1_cat_names
+    assert "Fujifilm Processing Chemicals" in b1_cat_names
+    assert "Custom Excel Segment" in b1_cat_names
+
+    # Verify Buyer 2 got Wholesale Customers from default picker
+    search_b2 = client.get("/api/customers?search=Excel%20Cat%20Buyer%202", headers=owner_headers).json()
+    assert search_b2["total"] == 1
+    assert any(c["name"] == "Wholesale Customers" for c in search_b2["items"][0]["categories"])
+
+    # 3. Webhook event logs are recorded and restricted to SUPER_ADMIN
+    assert client.get("/api/settings/webhook-logs", headers=owner_headers).status_code == 403
+    wlogs = client.get("/api/settings/webhook-logs", headers=admin_headers)
+    assert wlogs.status_code == 200
+    assert len(wlogs.json()) >= 1
+

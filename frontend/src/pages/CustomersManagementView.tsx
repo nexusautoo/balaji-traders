@@ -21,6 +21,8 @@ import {
   ChevronLeft,
   ChevronRight,
   Layers,
+  UploadCloud,
+  Download,
 } from 'lucide-react';
 
 interface CustomersManagementViewProps {
@@ -85,6 +87,13 @@ export const CustomersManagementView: React.FC<CustomersManagementViewProps> = (
 
   const [deleteTarget, setDeleteTarget] = useState<CustomerCRMItem | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
+
+  // Excel/CSV Smart Import Modal (nexus_admin)
+  const [importOpen, setImportOpen] = useState(false);
+  const [importFile, setImportFile] = useState<File | null>(null);
+  const [importCatIds, setImportCatIds] = useState<number[]>([]);
+  const [importAssignBatches, setImportAssignBatches] = useState(false);
+  const [isImporting, setIsImporting] = useState(false);
 
   const loadData = useCallback(async () => {
     try {
@@ -248,6 +257,36 @@ export const CustomersManagementView: React.FC<CustomersManagementViewProps> = (
     }
   };
 
+  const handleExcelImportSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!importFile) {
+      triggerToast('Select an Excel (.xlsx/.xls) or CSV file first.', 'error');
+      return;
+    }
+    setIsImporting(true);
+    try {
+      const formData = new FormData();
+      formData.append('file', importFile);
+      if (importCatIds.length > 0) {
+        formData.append('category_ids', importCatIds.join(','));
+      }
+      formData.append('assign_to_weekday_batches', String(importAssignBatches));
+      const res = await api.importBatchCustomers(formData);
+      triggerToast(
+        `Imported ${res.imported_count} new, categorized ${res.categorized_existing_count ?? 0} existing, auto-created ${res.auto_created_categories ?? 0} category(s).`,
+        'success'
+      );
+      setImportOpen(false);
+      setImportFile(null);
+      setImportCatIds([]);
+      await loadData();
+    } catch (err: any) {
+      triggerToast(err?.message || 'Excel import failed', 'error');
+    } finally {
+      setIsImporting(false);
+    }
+  };
+
   const items = data?.items || [];
   const allVisibleSelected = items.length > 0 && items.every((c) => selectedIds.includes(c.id));
 
@@ -275,6 +314,16 @@ export const CustomersManagementView: React.FC<CustomersManagementViewProps> = (
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {isSuperAdmin && (
+            <button
+              type="button"
+              onClick={() => setImportOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-700 hover:bg-emerald-100 dark:border-emerald-900 dark:bg-emerald-950/50 dark:text-emerald-300"
+            >
+              <UploadCloud className="h-3.5 w-3.5" />
+              <span>Import Excel / CSV</span>
+            </button>
+          )}
           {isSuperAdmin && onOpenLegacyBatches && (
             <button
               type="button"
@@ -282,13 +331,13 @@ export const CustomersManagementView: React.FC<CustomersManagementViewProps> = (
               className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
             >
               <Layers className="h-3.5 w-3.5" />
-              <span>Legacy Batch Import / Swap</span>
+              <span>Legacy Batch Swap</span>
             </button>
           )}
           <button
             type="button"
             onClick={() => {
-              setBulkScope(selectedIds.length > 0 ? 'selected' : 'batch');
+              setBulkScope(selectedIds.length > 0 ? 'selected' : isSuperAdmin ? 'batch' : 'uncategorized');
               setBulkCategoryIds([]);
               setBulkModalOpen(true);
             }}
@@ -296,7 +345,7 @@ export const CustomersManagementView: React.FC<CustomersManagementViewProps> = (
           >
             <Tags className="h-3.5 w-3.5" />
             <span>
-              Bulk Assign Category {selectedIds.length > 0 ? `(${selectedIds.length})` : ''}
+              {isSuperAdmin ? 'Bulk Assign Category' : 'Assign Categories'} {selectedIds.length > 0 ? `(${selectedIds.length})` : ''}
             </span>
           </button>
           <button
@@ -357,7 +406,7 @@ export const CustomersManagementView: React.FC<CustomersManagementViewProps> = (
       )}
 
       {/* Filters Row */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 rounded-xl border border-slate-200 bg-white p-3.5 dark:border-slate-800 dark:bg-slate-900">
+      <div className={`grid grid-cols-1 sm:grid-cols-2 ${isSuperAdmin ? 'lg:grid-cols-4' : 'lg:grid-cols-3'} gap-3 rounded-xl border border-slate-200 bg-white p-3.5 dark:border-slate-800 dark:bg-slate-900`}>
         <div className="relative">
           <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-slate-400" />
           <input
@@ -383,20 +432,22 @@ export const CustomersManagementView: React.FC<CustomersManagementViewProps> = (
           ))}
         </select>
 
-        <select
-          value={batchFilter}
-          onChange={(e) => { setBatchFilter(e.target.value); setPage(1); }}
-          className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800 dark:text-white"
-        >
-          <option value="">All Legacy Batches</option>
-          <option value="MONDAY">Monday Batch</option>
-          <option value="TUESDAY">Tuesday Batch</option>
-          <option value="WEDNESDAY">Wednesday Batch</option>
-          <option value="THURSDAY">Thursday Batch</option>
-          <option value="FRIDAY">Friday Batch</option>
-          <option value="SATURDAY">Saturday Batch</option>
-          <option value="UNASSIGNED">New / Unassigned Batch</option>
-        </select>
+        {isSuperAdmin && (
+          <select
+            value={batchFilter}
+            onChange={(e) => { setBatchFilter(e.target.value); setPage(1); }}
+            className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+          >
+            <option value="">All Legacy Batches</option>
+            <option value="MONDAY">Monday Batch</option>
+            <option value="TUESDAY">Tuesday Batch</option>
+            <option value="WEDNESDAY">Wednesday Batch</option>
+            <option value="THURSDAY">Thursday Batch</option>
+            <option value="FRIDAY">Friday Batch</option>
+            <option value="SATURDAY">Saturday Batch</option>
+            <option value="UNASSIGNED">New / Unassigned Batch</option>
+          </select>
+        )}
 
         <select
           value={optInFilter}
@@ -850,6 +901,102 @@ export const CustomersManagementView: React.FC<CustomersManagementViewProps> = (
               className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-bold text-white hover:bg-blue-500 disabled:opacity-50"
             >
               {isBulkAssigning ? 'Assigning...' : 'Apply Categories'}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Smart Excel / CSV Import Modal (nexus_admin) */}
+      <Modal
+        isOpen={importOpen}
+        onClose={() => setImportOpen(false)}
+        title="Import Excel / CSV with Auto-Categorization"
+        subtitle="Automatically reads Category columns OR applies your selected categories to all uploaded rows"
+        maxWidth="lg"
+      >
+        <form onSubmit={handleExcelImportSubmit} className="space-y-4">
+          <div className="rounded-xl border border-blue-200 bg-blue-50/50 dark:border-blue-900/60 dark:bg-blue-950/20 p-3.5 text-xs text-slate-700 dark:text-slate-300 space-y-2">
+            <p className="font-bold text-blue-900 dark:text-blue-200">How Excel Categorization Works:</p>
+            <ul className="list-disc pl-4 space-y-1 text-[11px]">
+              <li>
+                <strong>Automatic via Excel column:</strong> Add a <code className="font-mono font-bold">Category</code> column (comma-separated for multiple categories, e.g. <em>Fujifilm Processing Chemicals, Regular Customers</em>). Missing categories are created and assigned automatically.
+              </li>
+              <li>
+                <strong>Raw Tally / Uncategorized Excel:</strong> Pick default categories below to auto-assign every customer in this Excel file immediately on upload.
+              </li>
+            </ul>
+            <button
+              type="button"
+              onClick={() => void api.downloadCustomerImportTemplate()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-blue-300 bg-white dark:bg-slate-900 px-3 py-1.5 text-[11px] font-bold text-blue-700 dark:text-blue-300 hover:bg-blue-50"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>Download Sample Excel Template (.xlsx)</span>
+            </button>
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+              Select Excel or CSV File *
+            </label>
+            <input
+              type="file"
+              required
+              accept=".xlsx,.xls,.csv"
+              onChange={(e) => setImportFile(e.target.files?.[0] || null)}
+              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+              Also Auto-Assign These Categories to Every Row in This File (Optional)
+            </label>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-40 overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-700 p-2.5 bg-slate-50/50 dark:bg-slate-800/40">
+              {categories.map((cat) => {
+                const active = importCatIds.includes(cat.id);
+                return (
+                  <label key={cat.id} className="flex items-center gap-2 text-xs cursor-pointer p-1">
+                    <input
+                      type="checkbox"
+                      checked={active}
+                      onChange={() => {
+                        setImportCatIds((prev) =>
+                          active ? prev.filter((id) => id !== cat.id) : [...prev, cat.id]
+                        );
+                      }}
+                    />
+                    <span className="truncate">{cat.name}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+
+          <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={importAssignBatches}
+              onChange={(e) => setImportAssignBatches(e.target.checked)}
+            />
+            <span>Also fill any open slots in Legacy Monday–Saturday batches (keep unchecked for category-only import)</span>
+          </label>
+
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setImportOpen(false)}
+              className="rounded-lg border border-slate-300 px-4 py-2 text-xs font-semibold dark:border-slate-700"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={isImporting}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-500 disabled:opacity-50"
+            >
+              <UploadCloud className="h-3.5 w-3.5" />
+              <span>{isImporting ? 'Importing...' : 'Upload & Auto-Categorize'}</span>
             </button>
           </div>
         </form>

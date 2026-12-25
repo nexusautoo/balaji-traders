@@ -268,6 +268,12 @@ def is_valid_phone(phone: Any) -> bool:
     return bool(re.match(r"^91[6789]\d{9}$", norm))
 
 
+def is_valid_e164_digits(phone: Any) -> bool:
+    """Any valid international/test WhatsApp digit string (8-15 digits) for 1-on-1 Inbox replies."""
+    norm = normalize_phone_number(phone)
+    return bool(re.match(r"^\d{8,15}$", norm))
+
+
 class BaseWhatsAppProvider(ABC):
     @abstractmethod
     async def upload_media(
@@ -365,12 +371,12 @@ class MockWhatsAppProvider(BaseWhatsAppProvider):
         client: Optional[httpx.AsyncClient] = None
     ) -> Dict[str, Any]:
         norm_phone = normalize_phone_number(recipient_phone)
-        if not is_valid_phone(norm_phone):
+        if not is_valid_e164_digits(norm_phone):
             return {
                 "success": False,
                 "message_id": None,
                 "status": "FAILED",
-                "failure_reason": f"Invalid Indian mobile number: {recipient_phone}",
+                "failure_reason": f"Invalid WhatsApp phone number: {recipient_phone}",
                 "raw_response": {"error": "Invalid phone format"}
             }
         mock_msg_id = f"wamid.HBgM{norm_phone}TEXT{uuid.uuid4().hex[:14]}"
@@ -591,12 +597,12 @@ class MetaWhatsAppCloudProvider(BaseWhatsAppProvider):
         client: Optional[httpx.AsyncClient] = None
     ) -> Dict[str, Any]:
         norm_phone = normalize_phone_number(recipient_phone)
-        if not is_valid_phone(norm_phone):
+        if not is_valid_e164_digits(norm_phone):
             return {
                 "success": False,
                 "message_id": None,
                 "status": "FAILED",
-                "failure_reason": f"Invalid mobile format: {recipient_phone}",
+                "failure_reason": f"Invalid WhatsApp phone number: {recipient_phone}",
                 "raw_response": {"error": "Invalid format"}
             }
 

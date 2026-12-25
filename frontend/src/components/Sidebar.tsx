@@ -38,7 +38,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { id: 'categories', label: 'Customer Categories', icon: Tags },
     isSuperAdmin
       ? { id: 'compose', label: 'Campaigns', icon: Send }
-      : { id: 'history', label: 'Campaigns', icon: History },
+      : { id: 'batches', label: 'Mon–Sat Campaigns', icon: History },
     { id: 'reports', label: 'Message Reports', icon: FileBarChart2 },
     { id: 'settings', label: 'Settings', icon: Settings },
   ];
@@ -100,7 +100,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             const isActive =
               currentTab === item.id ||
               (item.id === 'compose' && (currentTab === 'batches' || currentTab === 'history' || currentTab === 'progress')) ||
-              (item.id === 'history' && currentTab === 'progress');
+              (item.id === 'batches' && (currentTab === 'history' || currentTab === 'progress'));
 
             return (
               <button

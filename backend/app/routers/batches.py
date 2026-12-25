@@ -1,5 +1,6 @@
 import os
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
+from typing import Optional
+from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile, File
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -69,12 +70,21 @@ def update_customer_contact(
 @router.post("/import")
 async def import_customers_to_batches(
     file: UploadFile = File(...),
+    category_ids: Optional[str] = Form(None),
+    assign_to_weekday_batches: bool = Form(True),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_super_admin),
 ):
     filename = os.path.basename((file.filename or "customers.xlsx").strip())
     if not filename.lower().endswith((".xlsx", ".xls", ".csv")):
         raise HTTPException(status_code=400, detail="Only .xlsx, .xls, and .csv files are supported.")
+
+    parsed_cat_ids = []
+    if category_ids:
+        for tok in category_ids.split(","):
+            tok = tok.strip()
+            if tok.isdigit():
+                parsed_cat_ids.append(int(tok))
 
     chunks = []
     total_read = 0
@@ -91,7 +101,14 @@ async def import_customers_to_batches(
         raise HTTPException(status_code=400, detail="Uploaded customer file is empty.")
 
     try:
-        return BatchService.import_customers_file(db, file_bytes, filename, imported_by=current_user)
+        return BatchService.import_customers_file(
+            db,
+            file_bytes,
+            filename,
+            imported_by=current_user,
+            default_category_ids=parsed_cat_ids or None,
+            assign_to_weekday_batches=assign_to_weekday_batches,
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception:

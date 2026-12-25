@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.database import get_db
-from app.models.models import WhatsAppMessage, Campaign
+from app.models.models import WhatsAppMessage, Campaign, WebhookEventLog
 from app.integrations.whatsapp_provider import (
     MetaWhatsAppCloudProvider,
     normalize_phone_number,
@@ -70,6 +70,29 @@ async def verify_whatsapp_webhook(
     )
 
 
+def _record_webhook_log(
+    db: Session,
+    http_status: int,
+    signature_valid: bool | None,
+    messages_count: int = 0,
+    statuses_count: int = 0,
+    event_summary: str = "",
+    error_detail: str | None = None,
+):
+    try:
+        db.add(WebhookEventLog(
+            http_status=http_status,
+            signature_valid=signature_valid,
+            messages_count=messages_count,
+            statuses_count=statuses_count,
+            event_summary=(event_summary or "")[:250] or None,
+            error_detail=(error_detail or "")[:1000] or None,
+        ))
+        db.commit()
+    except Exception:
+        db.rollback()
+
+
 @router.post("/webhooks/whatsapp")
 @router.post("/webhook")
 async def process_whatsapp_webhook(
@@ -91,8 +114,16 @@ async def process_whatsapp_webhook(
         or is_meta_app_secret_configured(db)
     )
 
+    sig_valid = True
     if must_verify_hmac:
         if not is_meta_app_secret_configured(db):
+            _record_webhook_log(
+                db,
+                http_status=403,
+                signature_valid=False,
+                event_summary="Rejected: Meta App Secret missing",
+                error_detail="WHATSAPP_APP_SECRET is not configured on Render or in Settings.",
+            )
             raise HTTPException(
                 status_code=403,
                 detail="Meta App Secret is not configured for webhook verification",
@@ -101,6 +132,13 @@ async def process_whatsapp_webhook(
         sig_header = request.headers.get("X-Hub-Signature-256", "")
         verifier = MetaWhatsAppCloudProvider(app_secret=cfg["app_secret"])
         if not verifier.verify_webhook_signature(raw_body, sig_header):
+            _record_webhook_log(
+                db,
+                http_status=403,
+                signature_valid=False,
+                event_summary="Rejected: Invalid X-Hub-Signature-256",
+                error_detail="Signature header did not match configured WHATSAPP_APP_SECRET.",
+            )
             raise HTTPException(
                 status_code=403,
                 detail="Invalid Meta webhook signature",
@@ -109,10 +147,13 @@ async def process_whatsapp_webhook(
     try:
         body = json.loads(raw_body.decode("utf-8"))
     except Exception:
+        _record_webhook_log(db, http_status=200, signature_valid=sig_valid, event_summary="Ignored non-JSON payload")
         return {"status": "ignored"}
 
     touched_campaign_ids = set()
     now = datetime.datetime.utcnow()
+    total_statuses = 0
+    total_incoming = 0
 
     try:
         entries = body.get("entry", []) if isinstance(body, dict) else []
@@ -141,6 +182,7 @@ async def process_whatsapp_webhook(
                 for st in value.get("statuses", []) or []:
                     if not isinstance(st, dict):
                         continue
+                    total_statuses += 1
 
                     wamid = st.get("id")
                     status_str = str(st.get("status", "")).upper()
@@ -187,7 +229,6 @@ async def process_whatsapp_webhook(
                         continue
 
                     if status_str in ("SENT", "DELIVERED", "READ"):
-                        # Record individual milestone timestamps whenever received
                         if status_str == "SENT" and not msg.sent_at:
                             msg.sent_at = event_dt
                         elif status_str == "DELIVERED":
@@ -199,7 +240,6 @@ async def process_whatsapp_webhook(
                             if not msg.read_at:
                                 msg.read_at = event_dt
 
-                        # FAILED is strictly terminal (except TIMEOUT_UNCONFIRMED reconciliation)
                         if msg.status == "FAILED" and not was_timeout_reconciled:
                             pass
                         elif was_timeout_reconciled:
@@ -211,7 +251,6 @@ async def process_whatsapp_webhook(
                                 msg.status = status_str
 
                     elif status_str == "FAILED":
-                        # Do not downgrade DELIVERED or READ back to FAILED
                         if msg.status not in ("DELIVERED", "READ"):
                             msg.status = "FAILED"
                             if not msg.failed_at:
@@ -241,6 +280,7 @@ async def process_whatsapp_webhook(
                 for incoming in value.get("messages", []) or []:
                     if not isinstance(incoming, dict):
                         continue
+                    total_incoming += 1
                     InboxService.ingest_incoming_message(
                         db=db,
                         incoming=incoming,
@@ -257,11 +297,28 @@ async def process_whatsapp_webhook(
             for camp in campaigns:
                 recompute_campaign_counts(db, camp)
 
+        db.add(WebhookEventLog(
+            http_status=200,
+            signature_valid=sig_valid,
+            messages_count=total_incoming,
+            statuses_count=total_statuses,
+            event_summary=f"Processed {total_incoming} incoming msg(s), {total_statuses} status update(s)",
+        ))
         db.commit()
 
     except Exception as exc:
         db.rollback()
-        print(f"[WHATSAPP WEBHOOK ERROR] {type(exc).__name__}: {str(exc)}")
+        err_str = f"{type(exc).__name__}: {str(exc)}"
+        print(f"[WHATSAPP WEBHOOK ERROR] {err_str}")
+        _record_webhook_log(
+            db,
+            http_status=200,
+            signature_valid=sig_valid,
+            messages_count=total_incoming,
+            statuses_count=total_statuses,
+            event_summary="Webhook processing error",
+            error_detail=err_str,
+        )
         return {"status": "accepted"}
 
     return {"status": "success"}

@@ -11,13 +11,13 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.models.models import (
-    Customer, Campaign, WhatsAppMessage, AuditLog, User,
+    Customer, CustomerCategory, CustomerCategoryLink, Campaign, WhatsAppMessage, AuditLog, User,
     BATCH_DAYS, BATCH_SIZE
 )
 from app.integrations.whatsapp_provider import (
     extract_first_phone, normalize_phone_number, is_valid_phone
 )
-from app.init_db import reconcile_customer_batches
+from app.init_db import reconcile_customer_batches, _slugify_category
 
 
 def get_current_week_key(reference: Optional[datetime.datetime] = None) -> str:
@@ -417,14 +417,18 @@ class BatchService:
         db: Session,
         file_bytes: bytes,
         filename: str,
-        imported_by: Optional[User] = None
+        imported_by: Optional[User] = None,
+        default_category_ids: Optional[List[int]] = None,
+        assign_to_weekday_batches: bool = True,
     ) -> Dict[str, Any]:
         """
         Parse customer Excel (.xlsx/.xls) or CSV cleanly:
-        - Supports both standard column-headered files (Name, Phone) AND raw Tally Sundry Debtors exports.
-        - If a customer has 2+ numbers (multiple columns or comma/slash separated), takes ONLY the FIRST number.
-        - Preserves original names and phones; never creates duplicate customer records.
-        - Automatically assigns into 6 weekday batches of 150 each.
+        - Supports both standard column-headered files (Name, Phone, Category, Business, City, Notes)
+          AND raw Tally Sundry Debtors exports.
+        - Automatically parses any Category / Categories / Group column (creating missing categories)
+          AND applies optional default_category_ids selected during upload.
+        - If a customer has 2+ numbers, takes ONLY the FIRST number.
+        - Preserves original names and phones; assigns categories on matching existing rows without creating duplicates.
         """
         ext = os.path.splitext(filename)[1].lower()
         buf = io.BytesIO(file_bytes)
@@ -439,20 +443,36 @@ class BatchService:
         else:
             raise ValueError("Unsupported file format. Upload .xlsx, .xls, or .csv.")
 
-        existing_customers = db.query(Customer).all()
+        existing_customers = db.query(Customer).filter(Customer.status != "DELETED").all()
         existing_codes = {c.customer_code for c in existing_customers}
-        existing_name_phone = {
-            (c.customer_name.strip().lower(), c.normalized_phone) for c in existing_customers
+        existing_by_name_phone = {
+            (c.customer_name.strip().lower(), c.normalized_phone): c for c in existing_customers
         }
-        existing_names = {c.customer_name.strip().lower() for c in existing_customers}
+        existing_by_name = {c.customer_name.strip().lower(): c for c in existing_customers}
+
+        all_cats = db.query(CustomerCategory).all()
+        cats_by_lower_name = {c.name.strip().lower(): c for c in all_cats}
+        cats_by_slug = {c.slug: c for c in all_cats}
+        existing_links = {
+            (r[0], r[1])
+            for r in db.query(CustomerCategoryLink.customer_id, CustomerCategoryLink.category_id).all()
+        }
+
+        base_cat_ids = sorted({int(cid) for cid in (default_category_ids or [])})
 
         imported = 0
         skipped_duplicates = 0
+        categorized_existing = 0
+        auto_created_categories = 0
         skipped_empty = 0
 
-        # Detect whether this is a headered CSV/Excel vs raw Sundry Debtors layout
+        # Detect headered CSV/Excel vs raw Sundry Debtors layout
         name_col_idx = None
         phone_col_idx = None
+        category_col_idx = None
+        business_col_idx = None
+        city_col_idx = None
+        notes_col_idx = None
         start_row = 0
 
         if len(rows_list) > 0:
@@ -460,18 +480,65 @@ class BatchService:
             for i, val in enumerate(first_row_vals):
                 if val in {"customer name", "party name", "name", "ledger name", "customer", "party"} and name_col_idx is None:
                     name_col_idx = i
-                elif val in {"phone", "mobile", "phone number", "mobile number", "contact", "whatsapp"} and phone_col_idx is None:
+                elif val in {"phone", "mobile", "phone number", "mobile number", "contact", "whatsapp", "whatsapp number"} and phone_col_idx is None:
                     phone_col_idx = i
+                elif val in {"category", "categories", "product category", "customer category", "group", "tag", "tags", "segment", "product"} and category_col_idx is None:
+                    category_col_idx = i
+                elif val in {"business name", "business", "company", "firm"} and business_col_idx is None:
+                    business_col_idx = i
+                elif val in {"city", "location", "town", "area"} and city_col_idx is None:
+                    city_col_idx = i
+                elif val in {"notes", "note", "remarks"} and notes_col_idx is None:
+                    notes_col_idx = i
             if name_col_idx is not None and phone_col_idx is not None:
                 start_row = 1
+
+        now = datetime.datetime.utcnow()
+
+        def _resolve_category_ids(raw_cat_cell) -> List[int]:
+            nonlocal auto_created_categories
+            resolved = list(base_cat_ids)
+            if raw_cat_cell is None or pd.isna(raw_cat_cell):
+                return resolved
+            raw_text = str(raw_cat_cell).strip()
+            if not raw_text or raw_text.lower() in {"nan", "none", "null"}:
+                return resolved
+            for part in re.split(r"[,;|]+", raw_text):
+                clean_part = " ".join(part.strip().split())
+                if not clean_part:
+                    continue
+                low = clean_part.lower()
+                cat_obj = cats_by_lower_name.get(low)
+                if not cat_obj:
+                    slug = _slugify_category(clean_part)
+                    cat_obj = cats_by_slug.get(slug)
+                if not cat_obj:
+                    cat_obj = CustomerCategory(
+                        name=clean_part[:150],
+                        slug=_slugify_category(clean_part)[:150],
+                        color="blue",
+                        is_default=False,
+                        created_by_role="excel_import",
+                    )
+                    db.add(cat_obj)
+                    db.flush()
+                    cats_by_lower_name[low] = cat_obj
+                    cats_by_slug[cat_obj.slug] = cat_obj
+                    auto_created_categories += 1
+                if cat_obj.id not in resolved:
+                    resolved.append(cat_obj.id)
+            return resolved
 
         for idx in range(start_row, len(rows_list)):
             row_vals = rows_list[idx]
             if name_col_idx is not None and phone_col_idx is not None:
                 raw_name = row_vals[name_col_idx] if name_col_idx < len(row_vals) else None
                 raw_phone = row_vals[phone_col_idx] if phone_col_idx < len(row_vals) else None
+                raw_cat = row_vals[category_col_idx] if (category_col_idx is not None and category_col_idx < len(row_vals)) else None
+                raw_biz = row_vals[business_col_idx] if (business_col_idx is not None and business_col_idx < len(row_vals)) else None
+                raw_city = row_vals[city_col_idx] if (city_col_idx is not None and city_col_idx < len(row_vals)) else None
+                raw_notes = row_vals[notes_col_idx] if (notes_col_idx is not None and notes_col_idx < len(row_vals)) else None
             else:
-                # Raw Tally Sundry Debtors layout: find first text cell (name) and first phone cell after it
                 non_null = [
                     (ci, v) for ci, v in enumerate(row_vals)
                     if v is not None and not pd.isna(v) and str(v).strip() != ""
@@ -481,13 +548,16 @@ class BatchService:
                     continue
                 raw_name = non_null[0][1]
                 raw_phone = non_null[1][1]
+                raw_cat = None
+                raw_biz = None
+                raw_city = None
+                raw_notes = None
 
             if pd.isna(raw_name) or pd.isna(raw_phone):
                 skipped_empty += 1
                 continue
 
             name_str = str(raw_name).strip()
-            # Skip Tally metadata rows like "OM" or dates
             if not name_str or name_str.upper() == "OM" or re.match(r"^\d{4}-\d{2}-\d{2}", name_str):
                 skipped_empty += 1
                 continue
@@ -498,10 +568,23 @@ class BatchService:
                 continue
 
             norm_phone = normalize_phone_number(first_phone)
+            row_cat_ids = _resolve_category_ids(raw_cat)
 
-            # Prevent duplicates
-            if (name_str.lower(), norm_phone) in existing_name_phone or name_str.lower() in existing_names:
+            existing_cust = existing_by_name_phone.get((name_str.lower(), norm_phone)) or existing_by_name.get(name_str.lower())
+            if existing_cust is not None:
                 skipped_duplicates += 1
+                linked_any = False
+                for cid in row_cat_ids:
+                    if (existing_cust.id, cid) not in existing_links:
+                        db.add(CustomerCategoryLink(
+                            customer_id=existing_cust.id,
+                            category_id=cid,
+                            assigned_by_role="excel_import",
+                        ))
+                        existing_links.add((existing_cust.id, cid))
+                        linked_any = True
+                if linked_any:
+                    categorized_existing += 1
                 continue
 
             base_code = re.sub(r"[^A-Za-z0-9]", "_", name_str).strip("_").upper()[:45] or f"CUST_{idx}"
@@ -515,16 +598,34 @@ class BatchService:
                 customer_code=code,
                 customer_name=name_str,
                 ledger_name=name_str,
+                business_name=str(raw_biz).strip()[:255] if (raw_biz is not None and not pd.isna(raw_biz) and str(raw_biz).strip()) else None,
+                city=str(raw_city).strip()[:120] if (raw_city is not None and not pd.isna(raw_city) and str(raw_city).strip()) else None,
+                notes=str(raw_notes).strip() if (raw_notes is not None and not pd.isna(raw_notes) and str(raw_notes).strip()) else None,
                 mobile=first_phone,
                 normalized_phone=norm_phone,
                 whatsapp_opt_in=True,
                 opt_out=False,
+                marketing_opt_in=True,
+                opt_in_source="excel_import",
+                opt_in_timestamp=now,
+                created_by_role="nexus_admin",
                 status="ACTIVE",
+                batch_day=None if assign_to_weekday_batches else "UNASSIGNED",
             )
             db.add(cust)
+            db.flush()
+
+            for cid in row_cat_ids:
+                db.add(CustomerCategoryLink(
+                    customer_id=cust.id,
+                    category_id=cid,
+                    assigned_by_role="excel_import",
+                ))
+                existing_links.add((cust.id, cid))
+
             existing_codes.add(code)
-            existing_names.add(name_str.lower())
-            existing_name_phone.add((name_str.lower(), norm_phone))
+            existing_by_name[name_str.lower()] = cust
+            existing_by_name_phone[(name_str.lower(), norm_phone)] = cust
             imported += 1
 
         db.commit()
@@ -539,6 +640,8 @@ class BatchService:
                 details={
                     "filename": filename,
                     "imported": imported,
+                    "categorized_existing": categorized_existing,
+                    "auto_created_categories": auto_created_categories,
                     "skipped_duplicates": skipped_duplicates,
                     "total_in_db": batch_stats["total"],
                 },
@@ -549,6 +652,8 @@ class BatchService:
             "success": True,
             "filename": filename,
             "imported_count": imported,
+            "categorized_existing_count": categorized_existing,
+            "auto_created_categories": auto_created_categories,
             "skipped_duplicates": skipped_duplicates,
             "skipped_empty": skipped_empty,
             "total_customers_in_db": batch_stats["total"],

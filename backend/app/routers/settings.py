@@ -21,6 +21,7 @@ from app.models.models import (
     MessageTemplate,
     CampaignMedia,
     WhatsAppMessage,
+    WebhookEventLog,
     User,
     AuditLog,
 )
@@ -71,6 +72,7 @@ def get_portal_readonly_settings(
     readiness_text = check_whatsapp_readiness(db, has_image=False)
     readiness_image = check_whatsapp_readiness(db, has_image=True)
     smap = {s.key: s.value for s in db.query(SystemSetting).all() if s.key}
+    last_wh = db.query(WebhookEventLog).order_by(WebhookEventLog.id.desc()).first()
     return {
         "client_name": smap.get("client_name", "Balaji Traders"),
         "client_owner": smap.get("client_owner", "Mukesh Kanodia"),
@@ -79,13 +81,38 @@ def get_portal_readonly_settings(
         "requested_provider": cfg["requested_provider"],
         "effective_provider": cfg["effective_provider"],
         "meta_configured": is_meta_token_configured(db) and (cfg["phone_number_id"] not in _PLACEHOLDER_PHONE_IDS),
+        "meta_app_secret_configured": is_meta_app_secret_configured(db),
         "webhook_path": "/api/webhooks/whatsapp",
+        "last_webhook_at": last_wh.received_at if last_wh else None,
+        "last_webhook_status": last_wh.http_status if last_wh else None,
+        "last_webhook_summary": last_wh.event_summary if last_wh else None,
         "text_template_name": cfg["text_template_name"],
         "image_template_name": cfg["image_template_name"],
         "template_language": cfg["template_language"],
         "text_template_approved": readiness_text["text_template_approved"],
         "image_template_approved": readiness_image["image_template_approved"],
     }
+
+
+@router.get("/webhook-logs")
+def get_webhook_event_logs(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_super_admin),
+):
+    rows = db.query(WebhookEventLog).order_by(WebhookEventLog.id.desc()).limit(25).all()
+    return [
+        {
+            "id": r.id,
+            "http_status": r.http_status,
+            "signature_valid": r.signature_valid,
+            "messages_count": r.messages_count,
+            "statuses_count": r.statuses_count,
+            "event_summary": r.event_summary,
+            "error_detail": r.error_detail,
+            "received_at": r.received_at,
+        }
+        for r in rows
+    ]
 
 
 @router.get("")

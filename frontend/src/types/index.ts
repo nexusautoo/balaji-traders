@@ -110,6 +110,7 @@ export interface CampaignReadiness {
   requested_provider: string;
   effective_provider: 'mock' | 'meta' | 'worker';
   meta_token_configured: boolean;
+  meta_app_secret_configured?: boolean;
   phone_number_id_configured: boolean;
   waba_id_configured?: boolean;
   text_template_name: string;
@@ -437,10 +438,25 @@ export interface PortalReadonlySettings {
   requested_provider: string;
   effective_provider: string;
   meta_configured: boolean;
+  meta_app_secret_configured?: boolean;
   webhook_path: string;
+  last_webhook_at?: string | null;
+  last_webhook_status?: number | null;
+  last_webhook_summary?: string | null;
   text_template_name: string;
   image_template_name: string;
   template_language: string;
   text_template_approved: boolean;
   image_template_approved: boolean;
+}
+
+export interface WebhookEventLogItem {
+  id: number;
+  http_status: number;
+  signature_valid?: boolean | null;
+  messages_count: number;
+  statuses_count: number;
+  event_summary?: string | null;
+  error_detail?: string | null;
+  received_at: string;
 }

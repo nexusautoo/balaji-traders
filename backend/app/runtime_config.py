@@ -114,6 +114,7 @@ def check_whatsapp_readiness(
     token_ready = cfg["api_token"].strip() not in _PLACEHOLDER_TOKENS
     phone_ready = cfg["phone_number_id"].strip() not in _PLACEHOLDER_PHONE_IDS
     waba_ready = cfg["account_id"].strip() not in _PLACEHOLDER_WABA_IDS
+    app_secret_ready = cfg["app_secret"].strip() not in _PLACEHOLDER_APP_SECRETS
     if cfg["requested_provider"] == "worker":
         return {
             "requested_provider": "worker",
@@ -196,6 +197,7 @@ def check_whatsapp_readiness(
         "requested_provider": cfg["requested_provider"],
         "effective_provider": cfg["effective_provider"],
         "meta_token_configured": token_ready,
+        "meta_app_secret_configured": app_secret_ready,
         "phone_number_id_configured": phone_ready,
         "waba_id_configured": waba_ready,
         "text_template_name": cfg["text_template_name"],

@@ -28,6 +28,9 @@ import {
   CheckCircle2,
   ShieldAlert,
   CalendarCheck2,
+  Wallet,
+  PlusCircle,
+  Trash2,
 } from 'lucide-react';
 
 interface DashboardOverviewProps {
@@ -56,24 +59,100 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
   const [summary, setSummary] = useState<DashboardSummaryKPIs | null>(null);
   const [readiness, setReadiness] = useState<CampaignReadiness | null>(null);
   const [batchesOverview, setBatchesOverview] = useState<BatchesOverviewResponse | null>(null);
+  const [credits, setCredits] = useState<any | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+
+  // Super Admin Top-up & Margin Calculator state
+  const [topupAmount, setTopupAmount] = useState('1500');
+  const [topupNote, setTopupNote] = useState('');
+  const [editClientRate, setEditClientRate] = useState('1.50');
+  const [editMetaCost, setEditMetaCost] = useState('1.03');
+  const [isSavingTopup, setIsSavingTopup] = useState(false);
+  const [isSavingRates, setIsSavingRates] = useState(false);
+  const [showTopupHistory, setShowTopupHistory] = useState(false);
 
   const loadDashboard = useCallback(async () => {
     try {
-      const [sumRes, rRes, bRes] = await Promise.all([
+      const [sumRes, rRes, bRes, cRes] = await Promise.all([
         api.getDashboardSummary(),
         api.getCampaignReadiness(false).catch(() => null),
         api.getBatchesOverview(false).catch(() => null),
+        api.getMessageCredits().catch(() => null),
       ]);
       setSummary(sumRes);
       setReadiness(rRes);
       setBatchesOverview(bRes);
+      if (cRes) {
+        setCredits(cRes);
+        setEditClientRate((prev) => (prev === '1.50' && cRes.client_rate_per_msg ? String(cRes.client_rate_per_msg) : prev));
+        if (cRes.meta_cost_per_msg) {
+          setEditMetaCost((prev) => (prev === '1.03' ? String(cRes.meta_cost_per_msg) : prev));
+        }
+      }
     } catch (err: any) {
       triggerToast(err?.message || 'Failed to load dashboard overview', 'error');
     } finally {
       setIsLoading(false);
     }
   }, [triggerToast]);
+
+  const handleAddTopup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const amt = parseFloat(topupAmount);
+    if (!amt || amt <= 0) {
+      triggerToast('Enter a valid amount in ₹', 'error');
+      return;
+    }
+    setIsSavingTopup(true);
+    try {
+      const updated = await api.addMessageCreditTopup({
+        amount_inr: amt,
+        note: topupNote.trim() || undefined,
+        client_rate_per_msg: parseFloat(editClientRate) || undefined,
+        meta_cost_per_msg: parseFloat(editMetaCost) || undefined,
+      });
+      setCredits(updated);
+      setTopupNote('');
+      triggerToast(`Added ₹${amt.toLocaleString('en-IN')} top-up cleanly!`, 'success');
+    } catch (err: any) {
+      triggerToast(err?.message || 'Failed to record top-up', 'error');
+    } finally {
+      setIsSavingTopup(false);
+    }
+  };
+
+  const handleSaveRates = async () => {
+    const cRate = parseFloat(editClientRate);
+    const mRate = parseFloat(editMetaCost);
+    if (!cRate || cRate <= 0 || !mRate || mRate <= 0) {
+      triggerToast('Enter valid positive rates', 'error');
+      return;
+    }
+    setIsSavingRates(true);
+    try {
+      const updated = await api.updateMessageCreditRates({
+        client_rate_per_msg: cRate,
+        meta_cost_per_msg: mRate,
+      });
+      setCredits(updated);
+      triggerToast('Saved message pricing rates', 'success');
+    } catch (err: any) {
+      triggerToast(err?.message || 'Failed to save rates', 'error');
+    } finally {
+      setIsSavingRates(false);
+    }
+  };
+
+  const handleDeleteTopup = async (topupId: string) => {
+    if (!window.confirm('Delete this top-up entry?')) return;
+    try {
+      const updated = await api.deleteMessageCreditTopup(topupId);
+      setCredits(updated);
+      triggerToast('Top-up entry deleted', 'success');
+    } catch (err: any) {
+      triggerToast(err?.message || 'Failed to delete top-up', 'error');
+    }
+  };
 
   useEffect(() => {
     let active = true;
@@ -263,6 +342,293 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
           )}
         </div>
       )}
+
+      {/* Message Balance & Credits Card (Client sees Remaining Credits; Super Admin also sees Meta Load & Profit) */}
+      {credits && (() => {
+        const previewAmt = Math.max(0, parseFloat(topupAmount) || 0);
+        const previewClientRate = Math.max(0.01, parseFloat(editClientRate) || credits.client_rate_per_msg || 1.5);
+        const previewMetaRate = Math.max(0.01, parseFloat(editMetaCost) || credits.meta_cost_per_msg || 1.03);
+        const previewMsgs = Math.floor(previewAmt / previewClientRate + 1e-9);
+        const previewMetaLoad = Math.round(previewMsgs * previewMetaRate * 100) / 100;
+        const previewProfit = Math.round((previewAmt - previewMetaLoad) * 100) / 100;
+
+        return (
+          <div
+            className={`rounded-2xl border p-4 sm:p-5 shadow-xs space-y-4 ${
+              credits.low_balance
+                ? 'border-amber-300 bg-amber-50/40 dark:border-amber-800 dark:bg-amber-950/20'
+                : 'border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="rounded-xl bg-emerald-50 p-2.5 text-emerald-600 dark:bg-emerald-950 dark:text-emerald-400">
+                  <Wallet className="h-5 w-5" />
+                </div>
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white">
+                      Message Balance &amp; Credits
+                    </h3>
+                    {credits.low_balance && (
+                      <span className="inline-flex items-center rounded-full bg-amber-100 px-2.5 py-0.5 text-[10px] font-bold text-amber-800 dark:bg-amber-950 dark:text-amber-300">
+                        Low Balance &mdash; Add Funds Soon
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Calculated at &#8377;{Number(credits.client_rate_per_msg).toFixed(2)} per delivered WhatsApp message
+                  </p>
+                </div>
+              </div>
+
+              <div className="text-right">
+                <div
+                  className={`text-2xl sm:text-3xl font-extrabold ${
+                    credits.remaining_messages <= 150
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : 'text-emerald-600 dark:text-emerald-400'
+                  }`}
+                >
+                  {Number(credits.remaining_messages).toLocaleString('en-IN')}{' '}
+                  <span className="text-xs font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                    messages left
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Balance value: &#8377;{Number(credits.remaining_value_inr).toLocaleString('en-IN')}
+                </p>
+              </div>
+            </div>
+
+            {/* Client Balance Breakdown */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-3">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Total Paid</div>
+                <div className="mt-1 text-lg font-extrabold text-slate-900 dark:text-white">
+                  &#8377;{Number(credits.total_amount_paid_inr).toLocaleString('en-IN')}
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-3">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Total Purchased</div>
+                <div className="mt-1 text-lg font-extrabold text-blue-600 dark:text-blue-400">
+                  {Number(credits.total_messages_purchased).toLocaleString('en-IN')} msgs
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-3">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Delivered / Used</div>
+                <div className="mt-1 text-lg font-extrabold text-indigo-600 dark:text-indigo-400">
+                  {Number(credits.messages_delivered_used).toLocaleString('en-IN')} msgs
+                </div>
+              </div>
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-3">
+                <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Remaining Left</div>
+                <div className="mt-1 text-lg font-extrabold text-emerald-600 dark:text-emerald-400">
+                  {Number(credits.remaining_messages).toLocaleString('en-IN')} msgs
+                </div>
+              </div>
+            </div>
+
+            {/* Progress Bar */}
+            {credits.total_messages_purchased > 0 && (
+              <div className="space-y-1">
+                <div className="flex justify-between text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                  <span>Used: {credits.used_percent}%</span>
+                  <span>
+                    {Number(credits.messages_delivered_used).toLocaleString('en-IN')} /{' '}
+                    {Number(credits.total_messages_purchased).toLocaleString('en-IN')} messages delivered
+                  </span>
+                </div>
+                <div className="h-2.5 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                  <div
+                    className={`h-full rounded-full transition-all ${
+                      credits.used_percent >= 85
+                        ? 'bg-amber-500'
+                        : 'bg-emerald-500'
+                    }`}
+                    style={{ width: `${Math.min(100, credits.used_percent)}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* SUPER ADMIN ONLY: Meta Wallet Split, Profit Margin & Add Top-Up */}
+            {isSuperAdmin && (
+              <div className="rounded-xl border border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/50 dark:bg-indigo-950/20 p-4 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="text-[11px] font-extrabold uppercase tracking-wider text-indigo-700 dark:text-indigo-300">
+                      Nexus Admin Only &bull; Meta Top-Up &amp; Profit Margin
+                    </span>
+                    <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                      Hidden from Balaji. Shows exact Meta load vs. your retained margin.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <label className="flex items-center gap-1 font-semibold text-slate-700 dark:text-slate-300">
+                      <span>Client &#8377;/msg:</span>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0.1"
+                        value={editClientRate}
+                        onChange={(e) => setEditClientRate(e.target.value)}
+                        className="w-16 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-mono dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+                      />
+                    </label>
+                    <label className="flex items-center gap-1 font-semibold text-slate-700 dark:text-slate-300">
+                      <span>Meta &#8377;/msg:</span>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0.1"
+                        value={editMetaCost}
+                        onChange={(e) => setEditMetaCost(e.target.value)}
+                        className="w-16 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-mono dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      onClick={handleSaveRates}
+                      disabled={isSavingRates}
+                      className="rounded-lg border border-indigo-300 bg-white px-2.5 py-1 text-[11px] font-bold text-indigo-700 hover:bg-indigo-50 dark:border-indigo-800 dark:bg-slate-900 dark:text-indigo-300"
+                    >
+                      {isSavingRates ? 'Saving...' : 'Save Rates'}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="rounded-lg bg-white dark:bg-slate-900 border border-indigo-100 dark:border-indigo-900/60 p-3">
+                    <div className="text-[10px] font-bold uppercase text-slate-500">Total Received from Balaji</div>
+                    <div className="mt-0.5 text-base font-extrabold text-slate-900 dark:text-white">
+                      &#8377;{Number(credits.total_amount_paid_inr).toLocaleString('en-IN')}
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-white dark:bg-slate-900 border border-indigo-100 dark:border-indigo-900/60 p-3">
+                    <div className="text-[10px] font-bold uppercase text-blue-600">Load into Meta Wallet</div>
+                    <div className="mt-0.5 text-base font-extrabold text-blue-700 dark:text-blue-400">
+                      &#8377;{Number(credits.total_meta_load_inr ?? 0).toLocaleString('en-IN')}
+                    </div>
+                    <div className="text-[10px] text-slate-500">
+                      @ &#8377;{Number(credits.meta_cost_per_msg ?? 1.03).toFixed(2)}/msg
+                    </div>
+                  </div>
+                  <div className="rounded-lg bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-900/60 p-3">
+                    <div className="text-[10px] font-bold uppercase text-emerald-600">Your Retained Profit</div>
+                    <div className="mt-0.5 text-base font-extrabold text-emerald-700 dark:text-emerald-400">
+                      &#8377;{Number(credits.total_profit_retained_inr ?? 0).toLocaleString('en-IN')}
+                    </div>
+                    <div className="text-[10px] text-slate-500">
+                      &#8377;{Number(credits.margin_per_msg ?? 0.47).toFixed(2)}/msg margin
+                    </div>
+                  </div>
+                </div>
+
+                {/* Record New Client Payment + Instant Split Preview */}
+                <form onSubmit={handleAddTopup} className="space-y-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="number"
+                      step="1"
+                      min="1"
+                      required
+                      value={topupAmount}
+                      onChange={(e) => setTopupAmount(e.target.value)}
+                      placeholder="Amount received (₹)"
+                      className="w-40 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+                    />
+                    <input
+                      type="text"
+                      value={topupNote}
+                      onChange={(e) => setTopupNote(e.target.value)}
+                      placeholder="Note (e.g. UPI Dec 26)"
+                      className="flex-1 min-w-[160px] rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-800 dark:text-white"
+                    />
+                    <button
+                      type="submit"
+                      disabled={isSavingTopup}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-indigo-500 disabled:opacity-50"
+                    >
+                      <PlusCircle className="h-3.5 w-3.5" />
+                      <span>{isSavingTopup ? 'Adding...' : 'Record Payment'}</span>
+                    </button>
+                  </div>
+                  {previewAmt > 0 && (
+                    <div className="rounded-lg bg-white/90 dark:bg-slate-900/80 border border-indigo-200/80 dark:border-indigo-900 px-3 py-2 text-[11px] text-slate-700 dark:text-slate-300 flex flex-wrap items-center gap-x-4 gap-y-1">
+                      <span>
+                        <strong>Balaji gets:</strong> {previewMsgs.toLocaleString('en-IN')} messages
+                      </span>
+                      <span className="text-blue-700 dark:text-blue-400">
+                        <strong>Add to Meta:</strong> &#8377;{previewMetaLoad.toLocaleString('en-IN')}
+                      </span>
+                      <span className="text-emerald-700 dark:text-emerald-400">
+                        <strong>You keep:</strong> &#8377;{previewProfit.toLocaleString('en-IN')}
+                      </span>
+                    </div>
+                  )}
+                </form>
+              </div>
+            )}
+
+            {/* Collapsible Top-up History */}
+            {credits.topups && credits.topups.length > 0 && (
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setShowTopupHistory((v) => !v)}
+                  className="text-[11px] font-bold text-blue-600 hover:underline dark:text-blue-400"
+                >
+                  {showTopupHistory ? 'Hide Payment History' : `View Payment History (${credits.topups.length})`}
+                </button>
+                {showTopupHistory && (
+                  <div className="mt-2 divide-y divide-slate-100 dark:divide-slate-800 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/30">
+                    {credits.topups.map((t: any) => (
+                      <div key={t.id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs">
+                        <div>
+                          <span className="font-bold text-slate-900 dark:text-white">
+                            &#8377;{Number(t.amount_inr).toLocaleString('en-IN')}
+                          </span>{' '}
+                          <span className="text-emerald-600 font-semibold">
+                            (+{Number(t.messages_credited).toLocaleString('en-IN')} msgs)
+                          </span>
+                          {t.note && <span className="ml-2 text-slate-500">&bull; {t.note}</span>}
+                          {isSuperAdmin && t.meta_topup_inr !== undefined && (
+                            <span className="ml-2 text-[11px] text-indigo-600 dark:text-indigo-400">
+                              [Meta: &#8377;{Number(t.meta_topup_inr).toLocaleString('en-IN')} | Profit: &#8377;{Number(t.profit_inr).toLocaleString('en-IN')}]
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 text-[11px] text-slate-400">
+                          <span>
+                            {t.created_at
+                              ? new Date(t.created_at).toLocaleDateString('en-IN', {
+                                  day: 'numeric',
+                                  month: 'short',
+                                  year: 'numeric',
+                                })
+                              : ''}
+                          </span>
+                          {isSuperAdmin && (
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteTopup(t.id)}
+                              title="Delete entry"
+                              className="text-rose-500 hover:text-rose-700"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* 9 Clickable KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">

@@ -1,13 +1,26 @@
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.models.models import User
-from app.security.auth import get_current_user
+from app.models.models import User, UserRole
+from app.security.auth import get_current_user, require_super_admin
 from app.services.report_service import ReportService
 
 router = APIRouter(prefix="/reports", tags=["Message Reports & Analytics"])
+
+
+class CreditTopupRequest(BaseModel):
+    amount_inr: float = Field(..., gt=0, description="Amount received from client in INR")
+    note: Optional[str] = Field(default="", max_length=200)
+    client_rate_per_msg: Optional[float] = Field(default=None, gt=0)
+    meta_cost_per_msg: Optional[float] = Field(default=None, gt=0)
+
+
+class CreditRatesRequest(BaseModel):
+    client_rate_per_msg: float = Field(..., gt=0)
+    meta_cost_per_msg: float = Field(..., gt=0)
 
 
 @router.get("/dashboard-summary")
@@ -16,6 +29,63 @@ def get_dashboard_summary(
     current_user: User = Depends(get_current_user),
 ):
     return ReportService.get_dashboard_summary(db)
+
+
+@router.get("/credits")
+def get_message_credits(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    is_super_admin = current_user.role == UserRole.SUPER_ADMIN
+    return ReportService.get_message_credits(db, is_super_admin=is_super_admin)
+
+
+@router.post("/credits/topup")
+def add_message_credit_topup(
+    payload: CreditTopupRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_super_admin),
+):
+    try:
+        return ReportService.add_credit_topup(
+            db=db,
+            amount_inr=payload.amount_inr,
+            note=payload.note,
+            actor=current_user,
+            client_rate_override=payload.client_rate_per_msg,
+            meta_cost_override=payload.meta_cost_per_msg,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.put("/credits/rates")
+def update_message_credit_rates(
+    payload: CreditRatesRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_super_admin),
+):
+    try:
+        return ReportService.update_credit_rates(
+            db=db,
+            client_rate_per_msg=payload.client_rate_per_msg,
+            meta_cost_per_msg=payload.meta_cost_per_msg,
+            actor=current_user,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.delete("/credits/topup/{topup_id}")
+def delete_message_credit_topup(
+    topup_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_super_admin),
+):
+    try:
+        return ReportService.delete_credit_topup(db=db, topup_id=topup_id, actor=current_user)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
 
 
 @router.get("/messages")

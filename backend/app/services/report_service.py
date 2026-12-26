@@ -1,5 +1,7 @@
 import datetime
 import io
+import json
+import math
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
@@ -12,6 +14,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.config import settings
 from app.models.models import (
+    AuditLog,
     Campaign,
     Conversation,
     Customer,
@@ -19,6 +22,8 @@ from app.models.models import (
     CustomerCategoryLink,
     InboxMessage,
     MessageTemplate,
+    SystemSetting,
+    User,
     WhatsAppMessage,
 )
 from app.services.inbox_service import WINDOW_24H_SAFETY_SECONDS
@@ -619,3 +624,232 @@ class ReportService:
         today_ist = datetime.datetime.now(IST_TZ).strftime("%Y-%m-%d")
         filename = f"Balaji_{label}_Messages_{today_ist}.xlsx"
         return buf.getvalue(), filename
+
+    # ------------------------------------------------------------------
+    # Message Credits & Private Super-Admin Margin Tracker
+    # ------------------------------------------------------------------
+    WALLET_SETTING_KEY = "wallet_credits_ledger"
+    DEFAULT_CLIENT_RATE_INR = 1.50
+    DEFAULT_META_COST_INR = 1.03
+
+    @staticmethod
+    def _load_wallet_ledger(db: Session) -> Dict[str, Any]:
+        setting = db.query(SystemSetting).filter(
+            SystemSetting.key == ReportService.WALLET_SETTING_KEY
+        ).first()
+        if not setting or not setting.value:
+            return {
+                "client_rate_per_msg": ReportService.DEFAULT_CLIENT_RATE_INR,
+                "meta_cost_per_msg": ReportService.DEFAULT_META_COST_INR,
+                "topups": [],
+            }
+        try:
+            data = json.loads(setting.value)
+            if not isinstance(data, dict):
+                raise ValueError("Invalid ledger JSON")
+        except Exception:
+            data = {}
+        return {
+            "client_rate_per_msg": float(data.get("client_rate_per_msg") or ReportService.DEFAULT_CLIENT_RATE_INR),
+            "meta_cost_per_msg": float(data.get("meta_cost_per_msg") or ReportService.DEFAULT_META_COST_INR),
+            "topups": list(data.get("topups") or []),
+        }
+
+    @staticmethod
+    def _save_wallet_ledger(db: Session, ledger: Dict[str, Any]) -> None:
+        raw_val = json.dumps(ledger)
+        setting = db.query(SystemSetting).filter(
+            SystemSetting.key == ReportService.WALLET_SETTING_KEY
+        ).first()
+        if setting:
+            setting.value = raw_val
+            setting.updated_at = datetime.datetime.utcnow()
+        else:
+            db.add(SystemSetting(
+                key=ReportService.WALLET_SETTING_KEY,
+                value=raw_val,
+                description="Client message credits ledger & pricing rates",
+            ))
+
+    @staticmethod
+    def get_message_credits(db: Session, is_super_admin: bool = False) -> Dict[str, Any]:
+        ledger = ReportService._load_wallet_ledger(db)
+        client_rate = round(float(ledger["client_rate_per_msg"]), 4)
+        meta_cost = round(float(ledger["meta_cost_per_msg"]), 4)
+        topups: List[Dict[str, Any]] = ledger["topups"]
+
+        # Count all lifetime billable delivered messages (DELIVERED + READ)
+        messages_delivered_used = int(
+            db.query(func.count(WhatsAppMessage.id))
+            .filter(WhatsAppMessage.status.in_(["DELIVERED", "READ"]))
+            .scalar()
+            or 0
+        )
+
+        total_amount_paid_inr = round(sum(float(t.get("amount_inr", 0)) for t in topups), 2)
+        total_messages_purchased = int(sum(int(t.get("messages_credited", 0)) for t in topups))
+        raw_remaining = total_messages_purchased - messages_delivered_used
+        remaining_messages = max(0, raw_remaining)
+        remaining_value_inr = round(remaining_messages * client_rate, 2)
+        used_percent = (
+            min(100.0, round((messages_delivered_used / total_messages_purchased) * 100.0, 1))
+            if total_messages_purchased > 0
+            else 0.0
+        )
+
+        client_topups = [
+            {
+                "id": t.get("id"),
+                "amount_inr": round(float(t.get("amount_inr", 0)), 2),
+                "client_rate": round(float(t.get("client_rate", client_rate)), 2),
+                "messages_credited": int(t.get("messages_credited", 0)),
+                "note": t.get("note") or "",
+                "created_at": t.get("created_at"),
+            }
+            for t in reversed(topups)
+        ]
+
+        result: Dict[str, Any] = {
+            "client_rate_per_msg": client_rate,
+            "total_amount_paid_inr": total_amount_paid_inr,
+            "total_messages_purchased": total_messages_purchased,
+            "messages_delivered_used": messages_delivered_used,
+            "remaining_messages": remaining_messages,
+            "raw_remaining_messages": raw_remaining,
+            "remaining_value_inr": remaining_value_inr,
+            "used_percent": used_percent,
+            "low_balance": total_messages_purchased > 0 and remaining_messages <= 150,
+            "topups": client_topups,
+        }
+
+        if is_super_admin:
+            total_meta_load_inr = round(sum(float(t.get("meta_topup_inr", 0)) for t in topups), 2)
+            total_profit_retained_inr = round(total_amount_paid_inr - total_meta_load_inr, 2)
+            used_meta_cost_inr = round(messages_delivered_used * meta_cost, 2)
+            remaining_meta_needed_inr = round(remaining_messages * meta_cost, 2)
+            margin_per_msg = round(client_rate - meta_cost, 4)
+
+            admin_topups = [
+                {
+                    "id": t.get("id"),
+                    "amount_inr": round(float(t.get("amount_inr", 0)), 2),
+                    "client_rate": round(float(t.get("client_rate", client_rate)), 2),
+                    "meta_cost_rate": round(float(t.get("meta_cost_rate", meta_cost)), 2),
+                    "messages_credited": int(t.get("messages_credited", 0)),
+                    "meta_topup_inr": round(float(t.get("meta_topup_inr", 0)), 2),
+                    "profit_inr": round(float(t.get("profit_inr", 0)), 2),
+                    "note": t.get("note") or "",
+                    "created_at": t.get("created_at"),
+                    "created_by": t.get("created_by") or "Admin",
+                }
+                for t in reversed(topups)
+            ]
+
+            result.update({
+                "meta_cost_per_msg": meta_cost,
+                "margin_per_msg": margin_per_msg,
+                "total_meta_load_inr": total_meta_load_inr,
+                "total_profit_retained_inr": total_profit_retained_inr,
+                "used_meta_cost_inr": used_meta_cost_inr,
+                "remaining_meta_needed_inr": remaining_meta_needed_inr,
+                "topups": admin_topups,
+            })
+
+        return result
+
+    @staticmethod
+    def add_credit_topup(
+        db: Session,
+        amount_inr: float,
+        note: Optional[str],
+        actor: User,
+        client_rate_override: Optional[float] = None,
+        meta_cost_override: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        if amount_inr <= 0:
+            raise ValueError("Top-up amount must be greater than ₹0.")
+        ledger = ReportService._load_wallet_ledger(db)
+        c_rate = float(client_rate_override) if (client_rate_override and client_rate_override > 0) else float(ledger["client_rate_per_msg"])
+        m_rate = float(meta_cost_override) if (meta_cost_override and meta_cost_override > 0) else float(ledger["meta_cost_per_msg"])
+
+        messages_credited = int(math.floor((amount_inr / c_rate) + 1e-9))
+        meta_topup_inr = round(messages_credited * m_rate, 2)
+        profit_inr = round(amount_inr - meta_topup_inr, 2)
+
+        entry = {
+            "id": f"topup_{int(time.time() * 1000)}",
+            "amount_inr": round(float(amount_inr), 2),
+            "client_rate": round(c_rate, 4),
+            "meta_cost_rate": round(m_rate, 4),
+            "messages_credited": messages_credited,
+            "meta_topup_inr": meta_topup_inr,
+            "profit_inr": profit_inr,
+            "note": (note or "").strip()[:200],
+            "created_at": datetime.datetime.utcnow().isoformat() + "Z",
+            "created_by": actor.full_name or actor.email,
+        }
+        ledger["client_rate_per_msg"] = round(c_rate, 4)
+        ledger["meta_cost_per_msg"] = round(m_rate, 4)
+        ledger["topups"].append(entry)
+
+        ReportService._save_wallet_ledger(db, ledger)
+        db.add(AuditLog(
+            user_id=actor.id,
+            user_name=actor.full_name,
+            action="ADD_MESSAGE_CREDIT_TOPUP",
+            entity_type="SystemSetting",
+            entity_id=entry["id"],
+            details={
+                "amount_inr": entry["amount_inr"],
+                "messages_credited": messages_credited,
+                "meta_topup_inr": meta_topup_inr,
+                "profit_inr": profit_inr,
+            },
+        ))
+        db.commit()
+        return ReportService.get_message_credits(db, is_super_admin=True)
+
+    @staticmethod
+    def update_credit_rates(
+        db: Session,
+        client_rate_per_msg: float,
+        meta_cost_per_msg: float,
+        actor: User,
+    ) -> Dict[str, Any]:
+        if client_rate_per_msg <= 0 or meta_cost_per_msg <= 0:
+            raise ValueError("Rates must be greater than ₹0.")
+        ledger = ReportService._load_wallet_ledger(db)
+        ledger["client_rate_per_msg"] = round(float(client_rate_per_msg), 4)
+        ledger["meta_cost_per_msg"] = round(float(meta_cost_per_msg), 4)
+        ReportService._save_wallet_ledger(db, ledger)
+        db.add(AuditLog(
+            user_id=actor.id,
+            user_name=actor.full_name,
+            action="UPDATE_MESSAGE_CREDIT_RATES",
+            entity_type="SystemSetting",
+            entity_id=ReportService.WALLET_SETTING_KEY,
+            details={
+                "client_rate_per_msg": ledger["client_rate_per_msg"],
+                "meta_cost_per_msg": ledger["meta_cost_per_msg"],
+            },
+        ))
+        db.commit()
+        return ReportService.get_message_credits(db, is_super_admin=True)
+
+    @staticmethod
+    def delete_credit_topup(db: Session, topup_id: str, actor: User) -> Dict[str, Any]:
+        ledger = ReportService._load_wallet_ledger(db)
+        before_len = len(ledger["topups"])
+        ledger["topups"] = [t for t in ledger["topups"] if t.get("id") != topup_id]
+        if len(ledger["topups"]) == before_len:
+            raise ValueError("Top-up entry not found.")
+        ReportService._save_wallet_ledger(db, ledger)
+        db.add(AuditLog(
+            user_id=actor.id,
+            user_name=actor.full_name,
+            action="DELETE_MESSAGE_CREDIT_TOPUP",
+            entity_type="SystemSetting",
+            entity_id=topup_id,
+        ))
+        db.commit()
+        return ReportService.get_message_credits(db, is_super_admin=True)

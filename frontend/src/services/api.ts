@@ -62,10 +62,35 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
     headers['Content-Type'] = 'application/json';
   }
 
-  const response = await fetch(`${API_BASE}${endpoint}`, {
-    ...options,
-    headers,
-  });
+  const method = (options.method || 'GET').toUpperCase();
+  const maxAttempts = method === 'GET' ? 3 : 1;
+  let response!: Response;
+  let lastNetworkErr: any = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      response = await fetch(`${API_BASE}${endpoint}`, {
+        ...options,
+        headers,
+      });
+      if (method === 'GET' && [502, 503, 504].includes(response.status) && attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 2500));
+        continue;
+      }
+      lastNetworkErr = null;
+      break;
+    } catch (err) {
+      lastNetworkErr = err;
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 2500));
+        continue;
+      }
+    }
+  }
+
+  if (lastNetworkErr) {
+    throw lastNetworkErr;
+  }
 
   if (response.status === 401 && !endpoint.includes('/auth/login')) {
     localStorage.removeItem(TOKEN_STORAGE_KEY);
@@ -485,6 +510,33 @@ export const api = {
 
   // Dashboard Summary & Message Reports & Excel Export
   getDashboardSummary: () => request<any>('/reports/dashboard-summary'),
+
+  getMessageCredits: async () => request<any>('/reports/credits'),
+
+  addMessageCreditTopup: async (payload: {
+    amount_inr: number;
+    note?: string;
+    client_rate_per_msg?: number;
+    meta_cost_per_msg?: number;
+  }) =>
+    request<any>('/reports/credits/topup', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateMessageCreditRates: async (payload: {
+    client_rate_per_msg: number;
+    meta_cost_per_msg: number;
+  }) =>
+    request<any>('/reports/credits/rates', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteMessageCreditTopup: async (topupId: string) =>
+    request<any>(`/reports/credits/topup/${encodeURIComponent(topupId)}`, {
+      method: 'DELETE',
+    }),
 
   getMessageReports: (params: {
     status_tab: string;

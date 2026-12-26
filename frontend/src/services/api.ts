@@ -441,6 +441,12 @@ export const api = {
       { method: 'POST' }
     ),
 
+  deleteInboxConversation: (conversationId: number) =>
+    request<{ success: boolean; deleted_conversation_id: number; message: string }>(
+      `/inbox/conversations/${conversationId}`,
+      { method: 'DELETE' }
+    ),
+
   getInboxThread: (conversationId: number, markRead: boolean = true) =>
     request<any>(`/inbox/conversations/${conversationId}/messages?mark_read=${markRead}`),
 

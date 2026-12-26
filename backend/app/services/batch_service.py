@@ -494,23 +494,32 @@ class BatchService:
         notes_col_idx = None
         start_row = 0
 
-        if len(rows_list) > 0:
-            first_row_vals = [str(v).strip().lower() if (v is not None and not pd.isna(v)) else "" for v in rows_list[0]]
-            for i, val in enumerate(first_row_vals):
-                if val in {"customer name", "party name", "name", "ledger name", "customer", "party"} and name_col_idx is None:
-                    name_col_idx = i
-                elif val in {"phone", "mobile", "phone number", "mobile number", "primary phone", "primary mobile", "contact", "whatsapp", "whatsapp number"} and phone_col_idx is None:
-                    phone_col_idx = i
-                elif val in {"category", "categories", "product category", "customer category", "campaign", "campaign name", "customer campaign", "group", "tag", "tags", "segment", "product", "type"} and category_col_idx is None:
-                    category_col_idx = i
-                elif val in {"business name", "business", "company", "firm"} and business_col_idx is None:
-                    business_col_idx = i
-                elif val in {"city", "location", "town", "area"} and city_col_idx is None:
-                    city_col_idx = i
-                elif val in {"notes", "note", "remarks"} and notes_col_idx is None:
-                    notes_col_idx = i
-            if name_col_idx is not None and phone_col_idx is not None:
-                start_row = 1
+        # Scan up to the first 10 rows to locate the header row (handles title/OM rows above headers)
+        for r_idx in range(min(10, len(rows_list))):
+            cand_vals = [str(v).strip().lower() if (v is not None and not pd.isna(v)) else "" for v in rows_list[r_idx]]
+            c_name = c_phone = c_cat = c_biz = c_city = c_notes = None
+            for i, val in enumerate(cand_vals):
+                if val in {"customer name", "party name", "name", "names", "customer names", "party names", "ledger name", "customer", "party"} and c_name is None:
+                    c_name = i
+                elif val in {"phone", "phone no", "phone no.", "mobile", "mobile no", "mobile no.", "phone number", "mobile number", "primary phone", "primary mobile", "contact", "contact no", "whatsapp", "whatsapp number", "ph", "ph no", "cell"} and c_phone is None:
+                    c_phone = i
+                elif val in {"category", "categories", "product category", "customer category", "campaign", "campaign name", "customer campaign", "group", "tag", "tags", "segment", "product", "type", "fuji", "brand", "item", "series"} and c_cat is None:
+                    c_cat = i
+                elif val in {"business name", "business", "company", "firm"} and c_biz is None:
+                    c_biz = i
+                elif val in {"city", "location", "town", "area"} and c_city is None:
+                    c_city = i
+                elif val in {"notes", "note", "remarks"} and c_notes is None:
+                    c_notes = i
+            if c_name is not None and c_phone is not None:
+                name_col_idx = c_name
+                phone_col_idx = c_phone
+                category_col_idx = c_cat
+                business_col_idx = c_biz
+                city_col_idx = c_city
+                notes_col_idx = c_notes
+                start_row = r_idx + 1
+                break
 
         now = datetime.datetime.utcnow()
 

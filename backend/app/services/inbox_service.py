@@ -1150,3 +1150,39 @@ class InboxService:
             "status": msg.status,
             "template_name": tmpl.template_name,
         }
+
+    @staticmethod
+    def delete_conversation(
+        db: Session,
+        conversation_id: int,
+        user: User,
+    ) -> Dict[str, Any]:
+        conv = db.query(Conversation).filter(Conversation.id == conversation_id).first()
+        if not conv:
+            raise ValueError("Conversation not found")
+
+        phone_snapshot = conv.phone_number
+        # Delete incoming/echo inbox messages for this chat
+        db.query(InboxMessage).filter(InboxMessage.conversation_id == conv.id).delete(
+            synchronize_session=False
+        )
+        # Unlink outgoing campaign/manual WhatsAppMessage rows so campaign reports stay intact
+        db.query(WhatsAppMessage).filter(WhatsAppMessage.conversation_id == conv.id).update(
+            {WhatsAppMessage.conversation_id: None},
+            synchronize_session=False,
+        )
+        db.delete(conv)
+        db.add(AuditLog(
+            user_id=user.id,
+            user_name=user.full_name,
+            action="INBOX_CONVERSATION_DELETE",
+            entity_type="Conversation",
+            entity_id=str(conversation_id),
+            details={"phone": phone_snapshot},
+        ))
+        db.commit()
+        return {
+            "success": True,
+            "deleted_conversation_id": conversation_id,
+            "message": "Chat deleted from inbox.",
+        }

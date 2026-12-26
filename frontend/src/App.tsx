@@ -117,10 +117,10 @@ const MainApp: React.FC = () => {
 
   const triggerToast = useCallback((message: string, type: 'success' | 'error' = 'success') => {
     const id = Math.random().toString(36).substring(2, 9);
-    setToasts((prev) => [...prev, { id, message, type }]);
+    setToasts((prev) => [...prev.slice(-2), { id, message, type }]);
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4500);
+    }, 4000);
   }, []);
 
   const navigateTo = useCallback((tab: string, campaignId: number | null = null, replace: boolean = false) => {
@@ -216,12 +216,15 @@ const MainApp: React.FC = () => {
       setNotifications(notifs);
       setInboxUnreadCount(unreadRes.unread_count ?? 0);
 
-      // Show real toast when a brand new unread INBOX notification arrives during polling
+      // Batch brand-new unread INBOX notifications into a single toast to avoid flooding the screen
       if (firstPollDoneRef.current) {
-        for (const n of notifs) {
-          if (!n.is_read && !seenNotifIdsRef.current.has(n.id) && n.category === 'INBOX') {
-            triggerToast(n.title, 'success');
-          }
+        const newInboxNotifs = notifs.filter(
+          (n) => !n.is_read && !seenNotifIdsRef.current.has(n.id) && n.category === 'INBOX'
+        );
+        if (newInboxNotifs.length === 1) {
+          triggerToast(newInboxNotifs[0].title, 'success');
+        } else if (newInboxNotifs.length > 1) {
+          triggerToast(`${newInboxNotifs.length} new WhatsApp replies received`, 'success');
         }
       }
       for (const n of notifs) {
@@ -381,10 +384,10 @@ const MainApp: React.FC = () => {
             onLaunchCategoryCampaign={
               isSuperAdmin
                 ? (catId) => {
-                    setComposerCategoryId(catId);
-                    setComposerMode('CATEGORY');
-                    navigateTo('compose');
-                  }
+                  setComposerCategoryId(catId);
+                  setComposerMode('CATEGORY');
+                  navigateTo('compose');
+                }
                 : undefined
             }
             triggerToast={triggerToast}
@@ -470,18 +473,20 @@ const MainApp: React.FC = () => {
 
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 flex overflow-x-hidden">
-      {/* Toast Notifications */}
-      <div className="fixed bottom-5 right-5 z-50 flex flex-col gap-2 pointer-events-none max-w-[90vw]">
+      {/* Toast Notifications (max 3 visible, click to dismiss) */}
+      <div className="fixed bottom-5 right-5 z-50 flex flex-col gap-2 pointer-events-none max-w-[90vw] sm:max-w-sm">
         {toasts.map((t) => (
           <div
             key={t.id}
-            className={`pointer-events-auto flex items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-semibold shadow-lg ${
-              t.type === 'success'
-                ? 'bg-emerald-600 text-white shadow-emerald-600/20'
-                : 'bg-rose-600 text-white shadow-rose-600/20'
-            }`}
+            onClick={() => setToasts((prev) => prev.filter((item) => item.id !== t.id))}
+            title="Click to dismiss"
+            className={`pointer-events-auto cursor-pointer flex items-center justify-between gap-3 rounded-xl px-4 py-2.5 text-xs font-semibold shadow-lg transition ${t.type === 'success'
+              ? 'bg-emerald-600 text-white shadow-emerald-600/20'
+              : 'bg-rose-600 text-white shadow-rose-600/20'
+              }`}
           >
-            <span>{t.message}</span>
+            <span className="truncate">{t.message}</span>
+            <span className="text-white/80 hover:text-white text-sm leading-none shrink-0">&times;</span>
           </div>
         ))}
       </div>

@@ -28,6 +28,7 @@ import {
   FlaskConical,
   Plus,
   ShieldAlert,
+  Trash2,
 } from 'lucide-react';
 
 interface WhatsAppInboxViewProps {
@@ -73,6 +74,7 @@ export const WhatsAppInboxView: React.FC<WhatsAppInboxViewProps> = ({
 
   const [replyText, setReplyText] = useState('');
   const [isSendingReply, setIsSendingReply] = useState(false);
+  const [isDeletingChat, setIsDeletingChat] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
 
   const [newChatOpen, setNewChatOpen] = useState(false);
@@ -291,6 +293,26 @@ export const WhatsAppInboxView: React.FC<WhatsAppInboxViewProps> = ({
     };
   }, [newChatOpen, customerSearch]);
 
+  const handleDeleteConversation = async () => {
+    if (!selectedConvId || !activeConv || isDeletingChat) return;
+    const confirmed = window.confirm(
+      `Delete chat with ${activeConv.customer_name} (+${activeConv.phone_number})?\n\nThis removes the conversation from your WhatsApp Inbox without deleting the customer or campaign reports.`
+    );
+    if (!confirmed) return;
+    setIsDeletingChat(true);
+    try {
+      await api.deleteInboxConversation(selectedConvId);
+      triggerToast(`Deleted chat with ${activeConv.customer_name}`, 'success');
+      setSelectedConvId(null);
+      setThread(null);
+      await loadConversations(true);
+    } catch (err: any) {
+      triggerToast(err?.message || 'Failed to delete chat', 'error');
+    } finally {
+      setIsDeletingChat(false);
+    }
+  };
+
   const handleStartChatWithCustomer = async (customerId: number) => {
     try {
       const res = await api.openCustomerConversation(customerId);
@@ -364,9 +386,8 @@ export const WhatsAppInboxView: React.FC<WhatsAppInboxViewProps> = ({
     <div className="rounded-2xl border border-slate-200 bg-white shadow-xs dark:border-slate-800 dark:bg-slate-900 overflow-hidden h-[calc(100vh-11.5rem)] min-h-[560px] flex">
       {/* Left Pane: Conversation List */}
       <div
-        className={`w-full lg:w-[360px] xl:w-[390px] border-r border-slate-200 dark:border-slate-800 flex flex-col shrink-0 ${
-          selectedConvId ? 'hidden lg:flex' : 'flex'
-        }`}
+        className={`w-full lg:w-[360px] xl:w-[390px] border-r border-slate-200 dark:border-slate-800 flex flex-col shrink-0 ${selectedConvId ? 'hidden lg:flex' : 'flex'
+          }`}
       >
         <div className="p-3.5 border-b border-slate-200 dark:border-slate-800 space-y-2.5 bg-slate-50/70 dark:bg-slate-900">
           <div className="flex items-center justify-between gap-2">
@@ -432,11 +453,10 @@ export const WhatsAppInboxView: React.FC<WhatsAppInboxViewProps> = ({
                 key={key}
                 type="button"
                 onClick={() => setFilterMode(key)}
-                className={`rounded-md px-2 py-1 text-[11px] font-bold transition ${
-                  filterMode === key
-                    ? 'bg-blue-600 text-white'
-                    : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700'
-                }`}
+                className={`rounded-md px-2 py-1 text-[11px] font-bold transition ${filterMode === key
+                  ? 'bg-blue-600 text-white'
+                  : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700'
+                  }`}
               >
                 {label}
               </button>
@@ -470,9 +490,8 @@ export const WhatsAppInboxView: React.FC<WhatsAppInboxViewProps> = ({
                   key={conv.id}
                   type="button"
                   onClick={() => setSelectedConvId(conv.id)}
-                  className={`w-full text-left p-3.5 transition hover:bg-slate-50 dark:hover:bg-slate-800/50 ${
-                    active ? 'bg-blue-50/80 dark:bg-blue-950/30 border-l-4 border-l-blue-600' : ''
-                  }`}
+                  className={`w-full text-left p-3.5 transition hover:bg-slate-50 dark:hover:bg-slate-800/50 ${active ? 'bg-blue-50/80 dark:bg-blue-950/30 border-l-4 border-l-blue-600' : ''
+                    }`}
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
@@ -496,11 +515,10 @@ export const WhatsAppInboxView: React.FC<WhatsAppInboxViewProps> = ({
                         {formatIstTime(conv.last_message_at)}
                       </div>
                       <span
-                        className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[9px] font-bold ${
-                          convOpen
-                            ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
-                            : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
-                        }`}
+                        className={`inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[9px] font-bold ${convOpen
+                          ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
+                          : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                          }`}
                       >
                         {convOpen ? '24h Open' : 'Expired'}
                       </span>
@@ -536,9 +554,8 @@ export const WhatsAppInboxView: React.FC<WhatsAppInboxViewProps> = ({
 
       {/* Right Pane: Active Chat Thread & 24h Window Controls */}
       <div
-        className={`flex-1 flex flex-col min-w-0 bg-[#efeae2]/60 dark:bg-slate-950 ${
-          selectedConvId ? 'flex' : 'hidden lg:flex'
-        }`}
+        className={`flex-1 flex flex-col min-w-0 bg-[#efeae2]/60 dark:bg-slate-950 ${selectedConvId ? 'flex' : 'hidden lg:flex'
+          }`}
       >
         {!selectedConvId ? (
           <div className="flex-1 flex flex-col items-center justify-center p-8 text-center text-slate-500 dark:text-slate-400">
@@ -590,8 +607,8 @@ export const WhatsAppInboxView: React.FC<WhatsAppInboxViewProps> = ({
                 </div>
               </div>
 
-              {/* 24-Hour Window Status & Live Countdown */}
-              <div className="shrink-0">
+              {/* 24-Hour Window Status & Delete Chat */}
+              <div className="flex items-center gap-2 shrink-0">
                 {isWindowCurrentlyOpen ? (
                   <div className="inline-flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/50 dark:text-emerald-300">
                     <Clock className="h-3.5 w-3.5" />
@@ -604,6 +621,16 @@ export const WhatsAppInboxView: React.FC<WhatsAppInboxViewProps> = ({
                     <span>24-hour reply window expired</span>
                   </div>
                 )}
+                <button
+                  type="button"
+                  onClick={handleDeleteConversation}
+                  disabled={isDeletingChat}
+                  title="Delete chat from inbox"
+                  className="inline-flex items-center gap-1 rounded-xl border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs font-bold text-rose-700 hover:bg-rose-100 disabled:opacity-50 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300 transition"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">{isDeletingChat ? 'Deleting...' : 'Delete Chat'}</span>
+                </button>
               </div>
             </div>
 
@@ -622,11 +649,10 @@ export const WhatsAppInboxView: React.FC<WhatsAppInboxViewProps> = ({
                       className={`flex ${isIncoming ? 'justify-start' : 'justify-end'}`}
                     >
                       <div
-                        className={`max-w-[85%] sm:max-w-[70%] rounded-2xl px-3.5 py-2.5 shadow-xs border text-xs ${
-                          isIncoming
-                            ? 'bg-white border-slate-200 text-slate-800 dark:bg-slate-800 dark:border-slate-700 dark:text-slate-100 rounded-tl-xs'
-                            : 'bg-emerald-50 border-emerald-200 text-slate-900 dark:bg-emerald-950/60 dark:border-emerald-900 dark:text-slate-100 rounded-tr-xs'
-                        }`}
+                        className={`max-w-[85%] sm:max-w-[70%] rounded-2xl px-3.5 py-2.5 shadow-xs border text-xs ${isIncoming
+                          ? 'bg-white border-slate-200 text-slate-800 dark:bg-slate-800 dark:border-slate-700 dark:text-slate-100 rounded-tl-xs'
+                          : 'bg-emerald-50 border-emerald-200 text-slate-900 dark:bg-emerald-950/60 dark:border-emerald-900 dark:text-slate-100 rounded-tr-xs'
+                          }`}
                       >
                         {(m.campaign_name || m.template_name || m.source === 'MANUAL_REPLY' || m.source === 'APP_ECHO') && (
                           <div className="mb-1 flex items-center gap-1.5 text-[10px] font-bold text-slate-500 dark:text-slate-400">

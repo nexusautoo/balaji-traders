@@ -91,6 +91,22 @@ def open_customer_conversation(
         raise HTTPException(status_code=400, detail=str(e))
 
 
+@router.delete("/conversations/{conversation_id}")
+def delete_conversation(
+    conversation_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        return InboxService.delete_conversation(
+            db=db,
+            conversation_id=conversation_id,
+            user=current_user,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+
 @router.get("/conversations/{conversation_id}/messages")
 def get_conversation_messages(
     conversation_id: int,

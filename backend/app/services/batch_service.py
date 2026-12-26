@@ -426,7 +426,8 @@ class BatchService:
         Parse customer Excel (.xlsx/.xls) or CSV with strict automatic hygiene:
         - Extracts ONLY the PRIMARY (first) phone number when multiple numbers exist in a cell.
         - Normalizes to Indian E.164 digits (91XXXXXXXXXX) and REJECTS invalid/wrong phone formats.
-        - Scans & skips DUPLICATE phone numbers (both against existing DB records AND within the file).
+        - Scans & skips DUPLICATE phone numbers strictly by normalized WhatsApp number
+          (same shop name with a different WhatsApp number is preserved as a separate contact).
         - Auto-categorizes into Customer Campaigns from the Category/Campaign/Product column,
           selected default categories, or matching Excel filename/sheet name.
         - Links categories to matching existing customers without creating duplicates.
@@ -448,14 +449,10 @@ class BatchService:
         existing_customers = db.query(Customer).filter(Customer.status != "DELETED").all()
         existing_codes = {c.customer_code for c in existing_customers}
         existing_by_phone: Dict[str, Customer] = {}
-        existing_by_name_phone: Dict[tuple, Customer] = {}
-        existing_by_name: Dict[str, Customer] = {}
         for c in existing_customers:
             c_norm = normalize_phone_number(c.normalized_phone or c.mobile)
             if c_norm and c_norm not in existing_by_phone:
                 existing_by_phone[c_norm] = c
-            existing_by_name_phone[(c.customer_name.strip().lower(), c_norm)] = c
-            existing_by_name[c.customer_name.strip().lower()] = c
 
         all_cats = db.query(CustomerCategory).all()
         cats_by_lower_name = {c.name.strip().lower(): c for c in all_cats}
@@ -607,12 +604,9 @@ class BatchService:
 
             row_cat_ids = _resolve_category_ids(raw_cat)
 
-            # 3. Strict duplicate check by normalized phone FIRST, then by name
-            existing_cust = (
-                existing_by_phone.get(norm_phone)
-                or existing_by_name_phone.get((name_str.lower(), norm_phone))
-                or existing_by_name.get(name_str.lower())
-            )
+            # 3. Strict duplicate check by normalized WhatsApp phone number ONLY
+            #    (same shop name with a different WhatsApp number is kept as its own contact)
+            existing_cust = existing_by_phone.get(norm_phone)
             if existing_cust is not None:
                 skipped_duplicates += 1
                 linked_any = False
@@ -667,8 +661,6 @@ class BatchService:
 
             existing_codes.add(code)
             existing_by_phone[norm_phone] = cust
-            existing_by_name[name_str.lower()] = cust
-            existing_by_name_phone[(name_str.lower(), norm_phone)] = cust
             imported += 1
 
         db.commit()

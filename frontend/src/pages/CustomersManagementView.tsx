@@ -273,7 +273,7 @@ export const CustomersManagementView: React.FC<CustomersManagementViewProps> = (
       formData.append('assign_to_weekday_batches', String(importAssignBatches));
       const res = await api.importBatchCustomers(formData);
       triggerToast(
-        `Imported ${res.imported_count} new, categorized ${res.categorized_existing_count ?? 0} existing, auto-created ${res.auto_created_categories ?? 0} category(s).`,
+        `Imported ${res.imported_count} new • ${res.skipped_duplicates ?? 0} duplicates skipped • ${res.skipped_invalid_phone ?? 0} invalid numbers skipped • ${res.categorized_existing_count ?? 0} existing categorized.`,
         'success'
       );
       setImportOpen(false);
@@ -365,33 +365,30 @@ export const CustomersManagementView: React.FC<CustomersManagementViewProps> = (
           <button
             type="button"
             onClick={() => { setCategoryFilter(''); setAddedByBalajiOnly(false); setOptInFilter(''); setPage(1); }}
-            className={`rounded-full px-3 py-1 font-bold border transition ${
-              !categoryFilter && !addedByBalajiOnly && !optInFilter
-                ? 'bg-slate-900 text-white border-slate-900 dark:bg-white dark:text-slate-900'
-                : 'bg-white text-slate-600 border-slate-200 dark:bg-slate-900 dark:text-slate-300 dark:border-slate-700'
-            }`}
+            className={`rounded-full px-3 py-1 font-bold border transition ${!categoryFilter && !addedByBalajiOnly && !optInFilter
+              ? 'bg-slate-900 text-white border-slate-900 dark:bg-white dark:text-slate-900'
+              : 'bg-white text-slate-600 border-slate-200 dark:bg-slate-900 dark:text-slate-300 dark:border-slate-700'
+              }`}
           >
             All ({data.summary.total_customers})
           </button>
           <button
             type="button"
             onClick={() => { setCategoryFilter('uncategorized'); setPage(1); }}
-            className={`rounded-full px-3 py-1 font-bold border transition ${
-              categoryFilter === 'uncategorized'
-                ? 'bg-amber-600 text-white border-amber-600'
-                : 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-900'
-            }`}
+            className={`rounded-full px-3 py-1 font-bold border transition ${categoryFilter === 'uncategorized'
+              ? 'bg-amber-600 text-white border-amber-600'
+              : 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-900'
+              }`}
           >
             Uncategorized ({data.summary.uncategorized_count})
           </button>
           <button
             type="button"
             onClick={() => { setAddedByBalajiOnly((v) => !v); setPage(1); }}
-            className={`inline-flex items-center gap-1 rounded-full px-3 py-1 font-bold border transition ${
-              addedByBalajiOnly
-                ? 'bg-indigo-600 text-white border-indigo-600'
-                : 'bg-indigo-50 text-indigo-800 border-indigo-200 dark:bg-indigo-950/40 dark:text-indigo-300 dark:border-indigo-900'
-            }`}
+            className={`inline-flex items-center gap-1 rounded-full px-3 py-1 font-bold border transition ${addedByBalajiOnly
+              ? 'bg-indigo-600 text-white border-indigo-600'
+              : 'bg-indigo-50 text-indigo-800 border-indigo-200 dark:bg-indigo-950/40 dark:text-indigo-300 dark:border-indigo-900'
+              }`}
           >
             <Sparkles className="h-3 w-3" />
             Added by Balaji ({data.summary.balaji_added_count})
@@ -561,11 +558,10 @@ export const CustomersManagementView: React.FC<CustomersManagementViewProps> = (
                         <button
                           type="button"
                           onClick={() => handleToggleOptIn(c)}
-                          className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-bold border transition ${
-                            c.marketing_opt_in
-                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800'
-                              : 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800'
-                          }`}
+                          className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-bold border transition ${c.marketing_opt_in
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800'
+                            : 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800'
+                            }`}
                         >
                           {c.marketing_opt_in ? (
                             <>
@@ -581,10 +577,10 @@ export const CustomersManagementView: React.FC<CustomersManagementViewProps> = (
                       <td className="px-3 py-2.5 text-[11px] text-slate-500 whitespace-nowrap">
                         {c.last_contact_at
                           ? new Date(c.last_contact_at).toLocaleDateString('en-IN', {
-                              day: 'numeric',
-                              month: 'short',
-                              year: 'numeric',
-                            })
+                            day: 'numeric',
+                            month: 'short',
+                            year: 'numeric',
+                          })
                           : '-'}
                       </td>
                       <td className="px-3 py-2.5 text-right whitespace-nowrap">
@@ -733,11 +729,10 @@ export const CustomersManagementView: React.FC<CustomersManagementViewProps> = (
                 return (
                   <label
                     key={cat.id}
-                    className={`flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs cursor-pointer transition ${
-                      active
-                        ? 'border-blue-500 bg-blue-50 dark:bg-blue-950/40 text-blue-800 dark:text-blue-200 font-semibold'
-                        : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300'
-                    }`}
+                    className={`flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs cursor-pointer transition ${active
+                      ? 'border-blue-500 bg-blue-50 dark:bg-blue-950/40 text-blue-800 dark:text-blue-200 font-semibold'
+                      : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300'
+                      }`}
                   >
                     <input
                       type="checkbox"

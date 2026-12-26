@@ -48,13 +48,25 @@ class WindowExpiredError(PermissionError):
 def compute_window_state(
     last_incoming_meta_ts: Optional[int],
     now_unix: Optional[int] = None,
+    last_outgoing_at: Optional[datetime.datetime] = None,
 ) -> Dict[str, Any]:
     """
-    Compute 24-hour customer service window strictly from Meta's incoming Unix payload timestamp
-    using a 23h 59m cutoff (86340s). Never computed from server receive time or outgoing replies.
+    Compute the 24-hour chat window from the latest activity timestamp:
+    either Meta's incoming customer message timestamp OR the latest outgoing API message timestamp.
+    After 24 hours, the chat remains visible in read-only mode while free-form typing is locked.
     """
     now_ts = int(now_unix if now_unix is not None else time.time())
-    if not last_incoming_meta_ts:
+    inc_ts = int(last_incoming_meta_ts) if last_incoming_meta_ts else 0
+
+    out_ts = 0
+    if last_outgoing_at is not None:
+        if last_outgoing_at.tzinfo is None:
+            out_ts = int(last_outgoing_at.replace(tzinfo=datetime.timezone.utc).timestamp())
+        else:
+            out_ts = int(last_outgoing_at.astimezone(datetime.timezone.utc).timestamp())
+
+    anchor_ts = max(inc_ts, out_ts)
+    if anchor_ts <= 0:
         return {
             "is_window_open": False,
             "window_status": "EXPIRED",
@@ -65,18 +77,21 @@ def compute_window_state(
             "remaining_seconds": 0,
         }
 
-    anchor_ts = int(last_incoming_meta_ts)
     expires_unix = anchor_ts + WINDOW_24H_SAFETY_SECONDS
     remaining = max(0, expires_unix - now_ts)
     is_open = remaining > 0
 
-    last_incoming_dt = datetime.datetime.fromtimestamp(anchor_ts, tz=datetime.timezone.utc).replace(tzinfo=None)
+    last_incoming_dt = (
+        datetime.datetime.fromtimestamp(inc_ts, tz=datetime.timezone.utc).replace(tzinfo=None)
+        if inc_ts > 0
+        else datetime.datetime.fromtimestamp(anchor_ts, tz=datetime.timezone.utc).replace(tzinfo=None)
+    )
     expires_dt = datetime.datetime.fromtimestamp(expires_unix, tz=datetime.timezone.utc).replace(tzinfo=None)
 
     return {
         "is_window_open": is_open,
         "window_status": "OPEN" if is_open else "EXPIRED",
-        "last_incoming_meta_ts": anchor_ts,
+        "last_incoming_meta_ts": inc_ts if inc_ts > 0 else anchor_ts,
         "last_incoming_at": last_incoming_dt,
         "window_expires_unix": expires_unix,
         "window_expires_at": expires_dt,
@@ -688,7 +703,7 @@ class InboxService:
         expired_window_count = 0
 
         for conv in convs:
-            win = compute_window_state(conv.last_incoming_meta_ts, now_unix=now_unix)
+            win = compute_window_state(conv.last_incoming_meta_ts, now_unix=now_unix, last_outgoing_at=conv.last_message_at)
             if win["is_window_open"]:
                 active_window_count += 1
             else:
@@ -883,7 +898,12 @@ class InboxService:
 
         timeline.sort(key=lambda item: (item["timestamp"] or datetime.datetime.min, item["uid"]))
 
-        win = compute_window_state(conv.last_incoming_meta_ts)
+        latest_activity_dt = conv.last_message_at
+        if timeline and timeline[-1].get("timestamp"):
+            last_tl_dt = timeline[-1]["timestamp"]
+            if not latest_activity_dt or last_tl_dt > latest_activity_dt:
+                latest_activity_dt = last_tl_dt
+        win = compute_window_state(conv.last_incoming_meta_ts, last_outgoing_at=latest_activity_dt)
         display_name = (
             (conv.customer.customer_name if conv.customer else None)
             or conv.customer_name
@@ -931,7 +951,7 @@ class InboxService:
             raise ValueError("Reply message cannot be empty.")
 
         # Mandatory Backend 24-Hour Reply Window Enforcement (23h 59m cutoff)
-        win = compute_window_state(conv.last_incoming_meta_ts)
+        win = compute_window_state(conv.last_incoming_meta_ts, last_outgoing_at=conv.last_message_at)
         if not win["is_window_open"]:
             raise WindowExpiredError(
                 "24-hour customer service reply window has expired (23h 59m safety cutoff). "

@@ -110,7 +110,7 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
       icon: Users,
       tone: 'text-blue-600 bg-blue-50 dark:bg-blue-950/60 dark:text-blue-400',
       border: 'hover:border-blue-400',
-      onClick: () => onOpenCustomersFilter(),
+      onClick: () => (isSuperAdmin ? onOpenCustomersFilter() : onNavigateTab('categories')),
     },
     {
       title: 'Total Incoming Messages',
@@ -178,10 +178,7 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
     {
       title: 'Failed Messages',
       value: summary.failed_messages.toLocaleString('en-IN'),
-      subtitle:
-        (summary.superseded_failed_messages ?? 0) > 0
-          ? `Active runs only (${summary.superseded_failed_messages} superseded excluded)`
-          : 'Active campaign delivery failures',
+      subtitle: 'Latest campaign delivery failures',
       icon: XCircle,
       tone: 'text-rose-600 bg-rose-50 dark:bg-rose-950/60 dark:text-rose-400',
       border: 'hover:border-rose-400',
@@ -203,11 +200,10 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
                 Balaji Traders &bull; WhatsApp CRM &amp; Campaign Hub
               </h2>
               <span
-                className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[10px] font-bold ${
-                  readiness?.effective_provider === 'meta'
+                className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[10px] font-bold ${readiness?.effective_provider === 'meta'
                     ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
                     : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
-                }`}
+                  }`}
               >
                 {readiness?.effective_provider === 'meta' ? 'LIVE META CLOUD API' : 'SANDBOX / MOCK MODE'}
               </span>
@@ -429,11 +425,10 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
                   key={n.id}
                   type="button"
                   onClick={() => onSelectNotification(n)}
-                  className={`w-full text-left flex items-start justify-between gap-3 rounded-xl border p-3 transition hover:border-blue-400 ${
-                    n.is_read
+                  className={`w-full text-left flex items-start justify-between gap-3 rounded-xl border p-3 transition hover:border-blue-400 ${n.is_read
                       ? 'border-slate-200 bg-slate-50/40 dark:border-slate-800 dark:bg-slate-800/30'
                       : 'border-emerald-200 bg-emerald-50/50 dark:border-emerald-900/60 dark:bg-emerald-950/20'
-                  }`}
+                    }`}
                 >
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
@@ -473,17 +468,19 @@ export const DashboardOverview: React.FC<DashboardOverviewProps> = ({
             <ArrowRight className="h-3.5 w-3.5 text-slate-400" />
           </button>
 
-          <button
-            type="button"
-            onClick={() => onNavigateTab('customers')}
-            className="w-full flex items-center justify-between rounded-xl border border-slate-200 p-3 text-left text-xs font-semibold text-slate-800 hover:bg-slate-50 dark:border-slate-800 dark:text-slate-200 dark:hover:bg-slate-800"
-          >
-            <span className="flex items-center gap-2.5">
-              <Users className="h-4 w-4 text-blue-600" />
-              Add &amp; Categorize Customers
-            </span>
-            <ArrowRight className="h-3.5 w-3.5 text-slate-400" />
-          </button>
+          {isSuperAdmin && (
+            <button
+              type="button"
+              onClick={() => onNavigateTab('customers')}
+              className="w-full flex items-center justify-between rounded-xl border border-slate-200 p-3 text-left text-xs font-semibold text-slate-800 hover:bg-slate-50 dark:border-slate-800 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              <span className="flex items-center gap-2.5">
+                <Users className="h-4 w-4 text-blue-600" />
+                Add &amp; Categorize Customers
+              </span>
+              <ArrowRight className="h-3.5 w-3.5 text-slate-400" />
+            </button>
+          )}
 
           <button
             type="button"

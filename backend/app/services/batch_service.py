@@ -423,16 +423,17 @@ class BatchService:
         assign_to_weekday_batches: bool = True,
     ) -> Dict[str, Any]:
         """
-        Parse customer Excel (.xlsx/.xls) or CSV cleanly:
-        - Supports both standard column-headered files (Name, Phone, Category, Business, City, Notes)
-          AND raw Tally Sundry Debtors exports.
-        - Automatically parses any Category / Categories / Group column (creating missing categories)
-          AND applies optional default_category_ids selected during upload.
-        - If a customer has 2+ numbers, takes ONLY the FIRST number.
-        - Preserves original names and phones; assigns categories on matching existing rows without creating duplicates.
+        Parse customer Excel (.xlsx/.xls) or CSV with strict automatic hygiene:
+        - Extracts ONLY the PRIMARY (first) phone number when multiple numbers exist in a cell.
+        - Normalizes to Indian E.164 digits (91XXXXXXXXXX) and REJECTS invalid/wrong phone formats.
+        - Scans & skips DUPLICATE phone numbers (both against existing DB records AND within the file).
+        - Auto-categorizes into Customer Campaigns from the Category/Campaign/Product column,
+          selected default categories, or matching Excel filename/sheet name.
+        - Links categories to matching existing customers without creating duplicates.
         """
         ext = os.path.splitext(filename)[1].lower()
         buf = io.BytesIO(file_bytes)
+        target_sheet = ""
         if ext in (".xlsx", ".xls"):
             xl = pd.ExcelFile(buf)
             target_sheet = "Sundry Debtors" if "Sundry Debtors" in xl.sheet_names else xl.sheet_names[0]
@@ -446,10 +447,15 @@ class BatchService:
 
         existing_customers = db.query(Customer).filter(Customer.status != "DELETED").all()
         existing_codes = {c.customer_code for c in existing_customers}
-        existing_by_name_phone = {
-            (c.customer_name.strip().lower(), c.normalized_phone): c for c in existing_customers
-        }
-        existing_by_name = {c.customer_name.strip().lower(): c for c in existing_customers}
+        existing_by_phone: Dict[str, Customer] = {}
+        existing_by_name_phone: Dict[tuple, Customer] = {}
+        existing_by_name: Dict[str, Customer] = {}
+        for c in existing_customers:
+            c_norm = normalize_phone_number(c.normalized_phone or c.mobile)
+            if c_norm and c_norm not in existing_by_phone:
+                existing_by_phone[c_norm] = c
+            existing_by_name_phone[(c.customer_name.strip().lower(), c_norm)] = c
+            existing_by_name[c.customer_name.strip().lower()] = c
 
         all_cats = db.query(CustomerCategory).all()
         cats_by_lower_name = {c.name.strip().lower(): c for c in all_cats}
@@ -461,11 +467,23 @@ class BatchService:
 
         base_cat_ids = sorted({int(cid) for cid in (default_category_ids or [])})
 
+        # Fallback: if no default categories were selected, check if filename or sheet name matches an existing category
+        if not base_cat_ids:
+            fname_clean = os.path.splitext(os.path.basename(filename))[0].lower()
+            sheet_clean = (target_sheet or "").lower()
+            for cat in all_cats:
+                cname = cat.name.strip().lower()
+                if cname and (cname in fname_clean or (sheet_clean and cname in sheet_clean)):
+                    if cat.id not in base_cat_ids:
+                        base_cat_ids.append(cat.id)
+
         imported = 0
         skipped_duplicates = 0
+        skipped_invalid_phone = 0
         categorized_existing = 0
         auto_created_categories = 0
         skipped_empty = 0
+        invalid_samples: List[str] = []
 
         # Detect headered CSV/Excel vs raw Sundry Debtors layout
         name_col_idx = None
@@ -481,9 +499,9 @@ class BatchService:
             for i, val in enumerate(first_row_vals):
                 if val in {"customer name", "party name", "name", "ledger name", "customer", "party"} and name_col_idx is None:
                     name_col_idx = i
-                elif val in {"phone", "mobile", "phone number", "mobile number", "contact", "whatsapp", "whatsapp number"} and phone_col_idx is None:
+                elif val in {"phone", "mobile", "phone number", "mobile number", "primary phone", "primary mobile", "contact", "whatsapp", "whatsapp number"} and phone_col_idx is None:
                     phone_col_idx = i
-                elif val in {"category", "categories", "product category", "customer category", "group", "tag", "tags", "segment", "product"} and category_col_idx is None:
+                elif val in {"category", "categories", "product category", "customer category", "campaign", "campaign name", "customer campaign", "group", "tag", "tags", "segment", "product", "type"} and category_col_idx is None:
                     category_col_idx = i
                 elif val in {"business name", "business", "company", "firm"} and business_col_idx is None:
                     business_col_idx = i
@@ -563,15 +581,29 @@ class BatchService:
                 skipped_empty += 1
                 continue
 
+            # 1. Extract PRIMARY phone number only and normalize to 91XXXXXXXXXX
             first_phone = extract_first_phone(raw_phone)
             if not first_phone or not re.search(r"\d+", first_phone):
                 skipped_empty += 1
                 continue
 
             norm_phone = normalize_phone_number(first_phone)
+
+            # 2. Strict Indian mobile format validation (reject wrong/invalid numbers)
+            if not is_valid_phone(norm_phone):
+                skipped_invalid_phone += 1
+                if len(invalid_samples) < 15:
+                    invalid_samples.append(f"{name_str} ({first_phone})")
+                continue
+
             row_cat_ids = _resolve_category_ids(raw_cat)
 
-            existing_cust = existing_by_name_phone.get((name_str.lower(), norm_phone)) or existing_by_name.get(name_str.lower())
+            # 3. Strict duplicate check by normalized phone FIRST, then by name
+            existing_cust = (
+                existing_by_phone.get(norm_phone)
+                or existing_by_name_phone.get((name_str.lower(), norm_phone))
+                or existing_by_name.get(name_str.lower())
+            )
             if existing_cust is not None:
                 skipped_duplicates += 1
                 linked_any = False
@@ -625,6 +657,7 @@ class BatchService:
                 existing_links.add((cust.id, cid))
 
             existing_codes.add(code)
+            existing_by_phone[norm_phone] = cust
             existing_by_name[name_str.lower()] = cust
             existing_by_name_phone[(name_str.lower(), norm_phone)] = cust
             imported += 1
@@ -644,6 +677,7 @@ class BatchService:
                     "categorized_existing": categorized_existing,
                     "auto_created_categories": auto_created_categories,
                     "skipped_duplicates": skipped_duplicates,
+                    "skipped_invalid_phone": skipped_invalid_phone,
                     "total_in_db": batch_stats["total"],
                 },
             ))
@@ -656,6 +690,8 @@ class BatchService:
             "categorized_existing_count": categorized_existing,
             "auto_created_categories": auto_created_categories,
             "skipped_duplicates": skipped_duplicates,
+            "skipped_invalid_phone": skipped_invalid_phone,
+            "invalid_phone_samples": invalid_samples,
             "skipped_empty": skipped_empty,
             "total_customers_in_db": batch_stats["total"],
         }

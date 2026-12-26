@@ -412,6 +412,7 @@ export interface MessageReportsResponse {
   page_size: number;
   total_pages: number;
   tab_counts: Record<ReportStatusTab, number>;
+  failure_breakdown?: Array<{ reason: string; count: number }>;
   status_tab: ReportStatusTab;
 }
 

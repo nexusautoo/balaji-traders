@@ -34,7 +34,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const navItems = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { id: 'inbox', label: 'WhatsApp Inbox', icon: MessageSquare, badge: inboxUnreadCount },
-    { id: 'customers', label: 'Customers', icon: Users },
+    ...(isSuperAdmin ? [{ id: 'customers', label: 'Customers', icon: Users }] : []),
     { id: 'categories', label: 'Customer Categories', icon: Tags },
     isSuperAdmin
       ? { id: 'compose', label: 'Campaigns', icon: Send }
@@ -58,9 +58,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
       )}
 
       <aside
-        className={`fixed inset-y-0 left-0 z-50 flex w-64 flex-col bg-slate-900 text-slate-300 border-r border-slate-800 transition-transform duration-200 md:translate-x-0 md:z-40 ${
-          mobileOpen ? 'translate-x-0' : '-translate-x-full'
-        }`}
+        className={`fixed inset-y-0 left-0 z-50 flex w-64 flex-col bg-slate-900 text-slate-300 border-r border-slate-800 transition-transform duration-200 md:translate-x-0 md:z-40 ${mobileOpen ? 'translate-x-0' : '-translate-x-full'
+          }`}
       >
         {/* Brand Header */}
         <div className="flex h-16 items-center justify-between gap-2 border-b border-slate-800 px-5">
@@ -106,25 +105,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <button
                 key={item.id}
                 onClick={() => handleNavClick(item.id)}
-                className={`group flex w-full items-center justify-between rounded-lg px-3 py-2.5 text-xs font-medium transition-all duration-150 ${
-                  isActive
+                className={`group flex w-full items-center justify-between rounded-lg px-3 py-2.5 text-xs font-medium transition-all duration-150 ${isActive
                     ? 'bg-blue-600 text-white shadow-sm shadow-blue-600/40 font-semibold'
                     : 'text-slate-400 hover:bg-slate-800 hover:text-white'
-                }`}
+                  }`}
               >
                 <div className="flex items-center gap-3 min-w-0">
                   <Icon
-                    className={`h-4 w-4 shrink-0 transition-colors ${
-                      isActive ? 'text-white' : 'text-slate-500 group-hover:text-slate-200'
-                    }`}
+                    className={`h-4 w-4 shrink-0 transition-colors ${isActive ? 'text-white' : 'text-slate-500 group-hover:text-slate-200'
+                      }`}
                   />
                   <span className="truncate">{item.label}</span>
                 </div>
                 {typeof item.badge === 'number' && item.badge > 0 && (
                   <span
-                    className={`inline-flex min-w-[20px] items-center justify-center rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
-                      isActive ? 'bg-white text-blue-700' : 'bg-emerald-500 text-white'
-                    }`}
+                    className={`inline-flex min-w-[20px] items-center justify-center rounded-full px-1.5 py-0.5 text-[10px] font-bold ${isActive ? 'bg-white text-blue-700' : 'bg-emerald-500 text-white'
+                      }`}
                   >
                     {item.badge > 99 ? '99+' : item.badge}
                   </span>
@@ -140,22 +136,20 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </p>
               <button
                 onClick={() => handleNavClick('batches')}
-                className={`group flex w-full items-center gap-3 rounded-lg px-3 py-2 text-xs font-medium transition ${
-                  currentTab === 'batches'
+                className={`group flex w-full items-center gap-3 rounded-lg px-3 py-2 text-xs font-medium transition ${currentTab === 'batches'
                     ? 'bg-slate-800 text-white font-semibold'
                     : 'text-slate-400 hover:bg-slate-800 hover:text-white'
-                }`}
+                  }`}
               >
                 <Radio className="h-3.5 w-3.5 text-slate-500 group-hover:text-slate-200" />
                 <span className="truncate">6-Day Batches (Legacy)</span>
               </button>
               <button
                 onClick={() => handleNavClick('history')}
-                className={`group flex w-full items-center gap-3 rounded-lg px-3 py-2 text-xs font-medium transition ${
-                  currentTab === 'history'
+                className={`group flex w-full items-center gap-3 rounded-lg px-3 py-2 text-xs font-medium transition ${currentTab === 'history'
                     ? 'bg-slate-800 text-white font-semibold'
                     : 'text-slate-400 hover:bg-slate-800 hover:text-white'
-                }`}
+                  }`}
               >
                 <History className="h-3.5 w-3.5 text-slate-500 group-hover:text-slate-200" />
                 <span className="truncate">Campaign History</span>

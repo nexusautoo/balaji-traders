@@ -81,11 +81,9 @@ WEEKDAY_BATCH_SET = {"MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SA
 
 def _get_excluded_campaign_ids(db: Session, include_superseded: bool = False) -> Set[int]:
     """
-    Identify CANCELLED campaigns and any superseded aborted/partial runs so dead retry rows
-    (whether 0-submitted FAILED runs OR partial aborted retries replaced by a newer batch run
-    in the same week) do not inflate active Dashboard KPIs or default Message Reports.
-    Computes actual status counts directly from WhatsAppMessage rather than relying on cached
-    Campaign counter columns.
+    Identify CANCELLED campaigns and any older/superseded runs so Dashboard KPIs
+    (both Balaji Portal & Nexus Admin) and default Message Reports match the exact
+    latest active Mon–Sat batch runs (and active category campaigns) with zero inflation.
     """
     if include_superseded:
         return set()
@@ -101,7 +99,6 @@ def _get_excluded_campaign_ids(db: Session, include_superseded: bool = False) ->
     if not camps:
         return set()
 
-    # Compute exact live submitted/delivered/failed counts directly from WhatsAppMessage rows
     msg_rows = (
         db.query(WhatsAppMessage.campaign_id, WhatsAppMessage.status, func.count(WhatsAppMessage.id))
         .filter(WhatsAppMessage.campaign_id.isnot(None))
@@ -120,6 +117,9 @@ def _get_excluded_campaign_ids(db: Session, include_superseded: bool = False) ->
         if st == "FAILED":
             entry["failed"] += n
 
+    def _sort_key(c):
+        return (c.created_at or datetime.datetime.min, c.id)
+
     def _is_newer(later, earlier) -> bool:
         if later.created_at and earlier.created_at:
             if later.created_at > earlier.created_at:
@@ -130,53 +130,58 @@ def _get_excluded_campaign_ids(db: Session, include_superseded: bool = False) ->
 
     excluded: Set[int] = set()
     active_runs = []
+    weekday_candidates: Dict[str, List[Any]] = {d: [] for d in WEEKDAY_BATCH_SET}
+
     for c in camps:
         st = (c.status or "").upper()
         counts = stats_by_camp.get(c.id, {"submitted": 0, "delivered": 0, "failed": 0})
+        c_day = (c.batch_day or "").upper()
         if st == "CANCELLED":
             excluded.add(c.id)
-        elif counts["submitted"] > 0 or counts["delivered"] > 0:
+            continue
+        if counts["submitted"] > 0 or counts["delivered"] > 0:
             active_runs.append((c, counts))
+        if c_day in WEEKDAY_BATCH_SET:
+            weekday_candidates[c_day].append(c)
 
+    # 1. For Mon–Sat fixed batches: keep ONLY the single latest non-cancelled campaign per batch_day
+    #    (matches BatchService.get_batches_overview 1-to-1 so Sent/Delivered/Read/Failed always match!)
+    for day, day_camps in weekday_candidates.items():
+        if not day_camps:
+            continue
+        day_camps_sorted = sorted(day_camps, key=_sort_key, reverse=True)
+        latest_camp = day_camps_sorted[0]
+        for older_camp in day_camps_sorted[1:]:
+            excluded.add(older_camp.id)
+        # If the latest run itself was completely dead (0 submitted, 0 delivered, >0 failed)
+        # and there is a newer working run elsewhere, exclude it too.
+        l_counts = stats_by_camp.get(latest_camp.id, {"submitted": 0, "delivered": 0, "failed": 0})
+        if l_counts["submitted"] == 0 and l_counts["delivered"] == 0 and l_counts["failed"] > 0:
+            if any(_is_newer(later, latest_camp) for later, _ in active_runs):
+                excluded.add(latest_camp.id)
+
+    # 2. For non-weekday (category / manual) campaigns: exclude dead 0-sent runs or superseded failed retries
     for c in camps:
         if c.id in excluded:
+            continue
+        c_day = (c.batch_day or "").upper()
+        if c_day in WEEKDAY_BATCH_SET:
             continue
         counts = stats_by_camp.get(c.id, {"submitted": 0, "delivered": 0, "failed": 0})
         c_sub = counts["submitted"]
         c_del = counts["delivered"]
         c_fail = counts["failed"]
-        c_day = (c.batch_day or "").upper()
-        c_week = (c.week_key or "").strip()
         c_cat = (c.category_name or "").strip().lower()
 
         if c_fail <= 0:
             continue
 
-        # 1. Any completely dead/aborted run (0 submitted, 0 delivered, >0 failed) before ANY newer working run
         if c_sub == 0 and c_del == 0:
             if any(_is_newer(later, c) for later, _ in active_runs):
                 excluded.add(c.id)
                 continue
 
-        # 2. Any older weekday batch run replaced in the SAME (batch_day, week_key) by a newer working run
-        #    (matches how Mon-Sat cards only reflect the latest run per batch_day)
-        if c_day in WEEKDAY_BATCH_SET:
-            for later, l_counts in active_runs:
-                if not _is_newer(later, c):
-                    continue
-                l_day = (later.batch_day or "").upper()
-                l_week = (later.week_key or "").strip()
-                same_week = (c_week == l_week) or (not c_week) or (not l_week)
-                if l_day == c_day and same_week and (
-                    l_counts["submitted"] >= c_sub or c_fail > c_sub
-                ):
-                    excluded.add(c.id)
-                    break
-            if c.id in excluded:
-                continue
-
-        # 3. Any majority-failed non-batch run later replaced by a working same-category/working run
-        if c_day not in WEEKDAY_BATCH_SET and c_fail > c_sub:
+        if c_fail > c_sub:
             for later, _ in active_runs:
                 if not _is_newer(later, c):
                     continue
@@ -186,6 +191,29 @@ def _get_excluded_campaign_ids(db: Session, include_superseded: bool = False) ->
                     break
 
     return excluded
+
+
+def _get_latest_weekday_campaign_ids(db: Session) -> Set[int]:
+    """
+    Return the exact single latest non-cancelled campaign ID for each weekday (Mon–Sat),
+    matching BatchService.get_batches_overview() 1-to-1 so Dashboard & Message Reports
+    show the exact same Sent, Delivered, Read, and Failed (192) totals.
+    """
+    camps = (
+        db.query(Campaign.id, Campaign.batch_day, Campaign.created_at)
+        .filter(
+            Campaign.batch_day.in_(WEEKDAY_BATCH_SET),
+            Campaign.status != "CANCELLED",
+        )
+        .order_by(Campaign.created_at.desc(), Campaign.id.desc())
+        .all()
+    )
+    latest_by_day: Dict[str, int] = {}
+    for cid, bday, _ in camps:
+        day = (bday or "").upper()
+        if day in WEEKDAY_BATCH_SET and day not in latest_by_day:
+            latest_by_day[day] = int(cid)
+    return set(latest_by_day.values())
 
 
 class ReportService:
@@ -203,29 +231,33 @@ class ReportService:
         )
 
         cutoff_unix = int(time.time()) - WINDOW_24H_SAFETY_SECONDS
+        cutoff_dt = datetime.datetime.fromtimestamp(cutoff_unix, tz=datetime.timezone.utc).replace(tzinfo=None)
+
         active_windows = (
             db.query(func.count(Conversation.id))
             .filter(
-                Conversation.last_incoming_meta_ts.isnot(None),
-                Conversation.last_incoming_meta_ts > cutoff_unix,
+                or_(
+                    (Conversation.last_incoming_meta_ts.isnot(None)) & (Conversation.last_incoming_meta_ts > cutoff_unix),
+                    (Conversation.last_message_at.isnot(None)) & (Conversation.last_message_at > cutoff_dt),
+                )
             )
             .scalar()
             or 0
         )
-        expired_windows = (
-            db.query(func.count(Conversation.id))
-            .filter(
-                (Conversation.last_incoming_meta_ts.is_(None))
-                | (Conversation.last_incoming_meta_ts <= cutoff_unix)
-            )
-            .scalar()
-            or 0
-        )
+        total_conversations = db.query(func.count(Conversation.id)).scalar() or 0
+        expired_windows = max(0, int(total_conversations) - int(active_windows))
 
         excluded_campaign_ids = _get_excluded_campaign_ids(db, include_superseded=False)
+        latest_weekday_ids = _get_latest_weekday_campaign_ids(db)
 
-        msg_status_query = db.query(WhatsAppMessage.status, func.count(WhatsAppMessage.id))
-        if excluded_campaign_ids:
+        msg_status_query = db.query(WhatsAppMessage.status, func.count(WhatsAppMessage.id)).filter(
+            WhatsAppMessage.status != "SKIPPED",
+        )
+        if latest_weekday_ids:
+            msg_status_query = msg_status_query.filter(
+                WhatsAppMessage.campaign_id.in_(latest_weekday_ids)
+            )
+        elif excluded_campaign_ids:
             msg_status_query = msg_status_query.filter(
                 or_(
                     WhatsAppMessage.campaign_id.is_(None),
@@ -285,7 +317,7 @@ class ReportService:
         category_id: Optional[int] = None,
         search: Optional[str] = None,
         include_superseded: bool = False,
-    ) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, int], List[Dict[str, Any]]]:
         tab_key = (status_tab or "ALL").strip().upper()
         if tab_key not in STATUS_TAB_FILTERS:
             raise ValueError(f"Invalid status tab '{status_tab}'. Must be SENT, DELIVERED, READ, FAILED, or ALL.")
@@ -305,15 +337,19 @@ class ReportService:
 
         if campaign_id is not None:
             query = query.filter(WhatsAppMessage.campaign_id == campaign_id)
-        else:
-            excluded_ids = _get_excluded_campaign_ids(db, include_superseded=include_superseded)
-            if excluded_ids:
-                query = query.filter(
-                    or_(
-                        WhatsAppMessage.campaign_id.is_(None),
-                        ~WhatsAppMessage.campaign_id.in_(excluded_ids),
+        elif not include_superseded:
+            latest_weekday_ids = _get_latest_weekday_campaign_ids(db)
+            if latest_weekday_ids:
+                query = query.filter(WhatsAppMessage.campaign_id.in_(latest_weekday_ids))
+            else:
+                excluded_ids = _get_excluded_campaign_ids(db, include_superseded=False)
+                if excluded_ids:
+                    query = query.filter(
+                        or_(
+                            WhatsAppMessage.campaign_id.is_(None),
+                            ~WhatsAppMessage.campaign_id.in_(excluded_ids),
+                        )
                     )
-                )
 
         if start_utc is not None:
             query = query.filter(func.coalesce(WhatsAppMessage.sent_at, WhatsAppMessage.created_at) >= start_utc)
@@ -322,7 +358,6 @@ class ReportService:
 
         all_rows = query.all()
 
-        # Optional category filter (matches either message's campaign category_name/category_ids OR customer's assigned category)
         allowed_customer_ids_for_cat = None
         target_cat_name = None
         if category_id is not None:
@@ -371,8 +406,9 @@ class ReportService:
 
             pre_status_rows.append(m)
 
-        # Compute mutually exclusive tab counts over the filtered dataset
+        # Compute mutually exclusive tab counts and failure reason breakdown
         tab_counts = {"SENT": 0, "DELIVERED": 0, "READ": 0, "FAILED": 0, "ALL": len(pre_status_rows)}
+        failure_reason_counts: Dict[str, int] = {}
         for m in pre_status_rows:
             st = (m.status or "").upper()
             if st in ("SUBMITTED", "SENT"):
@@ -383,6 +419,13 @@ class ReportService:
                 tab_counts["READ"] += 1
             elif st == "FAILED":
                 tab_counts["FAILED"] += 1
+                reason_label = (m.failure_reason or m.error_code or "Unknown delivery failure").strip()
+                failure_reason_counts[reason_label] = failure_reason_counts.get(reason_label, 0) + 1
+
+        failure_breakdown = [
+            {"reason": k, "count": v}
+            for k, v in sorted(failure_reason_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        ]
 
         allowed_statuses = STATUS_TAB_FILTERS[tab_key]
         final_rows = (
@@ -427,7 +470,7 @@ class ReportService:
                 "timestamp": m.sent_at or m.created_at,
             })
 
-        return serialized, tab_counts
+        return serialized, tab_counts, failure_breakdown
 
     @staticmethod
     def get_message_reports(
@@ -442,7 +485,7 @@ class ReportService:
         page: int = 1,
         page_size: int = 50,
     ) -> Dict[str, Any]:
-        rows, tab_counts = ReportService._build_filtered_rows(
+        rows, tab_counts, failure_breakdown = ReportService._build_filtered_rows(
             db=db,
             status_tab=status_tab,
             date_from=date_from,
@@ -464,6 +507,7 @@ class ReportService:
             "page_size": safe_page_size,
             "total_pages": total_pages,
             "tab_counts": tab_counts,
+            "failure_breakdown": failure_breakdown,
             "status_tab": (status_tab or "ALL").strip().upper(),
         }
 
@@ -479,7 +523,7 @@ class ReportService:
         include_superseded: bool = False,
     ) -> Tuple[bytes, str]:
         tab_key = (status_tab or "ALL").strip().upper()
-        rows, _ = ReportService._build_filtered_rows(
+        rows, _, _ = ReportService._build_filtered_rows(
             db=db,
             status_tab=tab_key,
             date_from=date_from,
@@ -539,7 +583,6 @@ class ReportService:
             for col_idx, val in enumerate(vals, start=1):
                 cell = ws.cell(row=row_idx, column=col_idx)
                 if col_idx == 2:
-                    # Strictly format Phone Number as text string so Excel never renders scientific notation
                     cell.value = phone_str
                     cell.number_format = "@"
                     cell.data_type = "s"
@@ -552,12 +595,10 @@ class ReportService:
                     wrap_text=(col_idx in (3, 10)),
                 )
 
-        # Freeze header row and enable auto-filter
         ws.freeze_panes = "A2"
         last_row = max(1, len(rows) + 1)
         ws.auto_filter.ref = f"A1:J{last_row}"
 
-        # Auto-adjust column widths cleanly
         min_widths = {1: 22, 2: 18, 3: 42, 4: 26, 5: 30, 6: 16, 7: 23, 8: 23, 9: 23, 10: 32}
         max_widths = {1: 35, 2: 20, 3: 60, 4: 38, 5: 44, 6: 18, 7: 26, 8: 26, 9: 26, 10: 50}
         for col_idx in range(1, len(headers) + 1):

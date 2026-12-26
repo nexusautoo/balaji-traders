@@ -203,19 +203,17 @@ export const MessageReportsView: React.FC<MessageReportsViewProps> = ({
                 setActiveTab(t.key);
                 setPage(1);
               }}
-              className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-bold border transition ${
-                isActive
+              className={`inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-bold border transition ${isActive
                   ? 'bg-blue-600 text-white border-blue-600 shadow-sm'
                   : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50 dark:bg-slate-900 dark:text-slate-300 dark:border-slate-800'
-              }`}
+                }`}
             >
               <span>{t.label}</span>
               <span
-                className={`rounded-full px-2 py-0.5 text-[10px] font-extrabold ${
-                  isActive
+                className={`rounded-full px-2 py-0.5 text-[10px] font-extrabold ${isActive
                     ? 'bg-white/20 text-white'
                     : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
-                }`}
+                  }`}
               >
                 {cnt}
               </span>
@@ -293,6 +291,26 @@ export const MessageReportsView: React.FC<MessageReportsViewProps> = ({
         </label>
       </div>
 
+      {/* Failure Reason Breakdown when viewing Failed tab */}
+      {activeTab === 'FAILED' && report?.failure_breakdown && report.failure_breakdown.length > 0 && (
+        <div className="rounded-xl border border-rose-200 bg-rose-50/60 p-3.5 dark:border-rose-900/60 dark:bg-rose-950/20 space-y-2">
+          <div className="text-xs font-bold text-rose-800 dark:text-rose-300">
+            Why Messages Failed ({report.tab_counts?.FAILED ?? 0} total)
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {report.failure_breakdown.map((fb) => (
+              <span
+                key={fb.reason}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-white px-2.5 py-1 text-[11px] text-rose-700 dark:border-rose-900 dark:bg-slate-900 dark:text-rose-300"
+              >
+                <span className="font-extrabold">{fb.count}</span>
+                <span className="truncate max-w-md">{fb.reason}</span>
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Report Table */}
       <div className="rounded-2xl border border-slate-200 bg-white shadow-xs overflow-hidden dark:border-slate-800 dark:bg-slate-900">
         <div className="overflow-x-auto">
@@ -359,17 +377,16 @@ export const MessageReportsView: React.FC<MessageReportsViewProps> = ({
                     </td>
                     <td className="px-4 py-2.5">
                       <span
-                        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                          row.status === 'READ'
+                        className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold ${row.status === 'READ'
                             ? 'bg-cyan-100 text-cyan-800 dark:bg-cyan-950 dark:text-cyan-300'
                             : row.status === 'DELIVERED'
-                            ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
-                            : row.status === 'SENT'
-                            ? 'bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300'
-                            : row.status === 'FAILED'
-                            ? 'bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300'
-                            : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
-                        }`}
+                              ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
+                              : row.status === 'SENT'
+                                ? 'bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300'
+                                : row.status === 'FAILED'
+                                  ? 'bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300'
+                                  : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                          }`}
                       >
                         {row.status === 'READ' ? (
                           <Eye className="h-3 w-3" />
